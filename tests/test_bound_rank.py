@@ -29,6 +29,7 @@ from chapterverse.bound_rank import (
     expand_siblings,
     parse_sibling_range,
     rank_sections,
+    split_subqueries,
 )
 from chapterverse.contracts import (
     RouteEvent,
@@ -37,6 +38,8 @@ from chapterverse.contracts import (
     Window,
     canonical_json,
 )
+from chapterverse.dense.embed import load_model
+from chapterverse.dense.retriever import DenseRetriever
 from chapterverse.dense.store import BinaryInt8Store
 from chapterverse.pipeline import (
     TOP_SECTION_WINDOWS,
@@ -45,6 +48,7 @@ from chapterverse.pipeline import (
     _premise_passage,
     select_ranked_windows,
 )
+from chapterverse.store import open_store
 from chapterverse.store.manifest import sha256_file
 from chapterverse.windows import build_windows
 
@@ -808,3 +812,395 @@ def test_premise_passage_trims_to_highlight_and_clears_limbs() -> None:
     assert len(trimmed.text) < len(long_text)
     assert "target clause here." in trimmed.text
     assert trimmed.limbs == ()
+
+
+# ------------------------------------------------ 10. Structural Extent, Exception Xrefs, Clauses
+
+
+def test_split_subqueries_compound_and_single_cases() -> None:
+    assert split_subqueries("") == []
+    assert split_subqueries("What is s. 2 of the Health and Safety at Work etc. Act 1974?") == [
+        "What is s. 2 of the Health and Safety at Work etc. Act 1974?"
+    ]
+    assert split_subqueries(
+        "Under s.9 of the Consumer Rights Act 2015, what must goods be? (Consumer Rights Act 2015)"
+    ) == [
+        "Under s.9 of the Consumer Rights Act 2015, what must goods be? (Consumer Rights Act 2015)"
+    ]
+    assert split_subqueries("Does this apply in England and Wales?") == [
+        "Does this apply in England and Wales?"
+    ]
+    assert split_subqueries(
+        "What is the standard statutory time limit for bringing a simple breach of contract "
+        "claim in the UK, and does the Limitation Act 1980 govern claims across all UK nations?"
+    ) == [
+        (
+            "What is the standard statutory time limit for bringing a simple breach of contract "
+            "claim in the UK"
+        ),
+        "does the Limitation Act 1980 govern claims across all UK nations?",
+    ]
+    assert split_subqueries(
+        "Under the Unfair Contract Terms Act 1977, can a commercial supplier exclude liability "
+        "for negligence in a standard written B2B contract? Identify the key statutory exceptions "
+        "where these controls do not apply."
+    ) == [
+        (
+            "Under the Unfair Contract Terms Act 1977, can a commercial supplier exclude liability "
+            "for negligence in a standard written B2B contract?"
+        ),
+        "Identify the key statutory exceptions where these controls do not apply.",
+    ]
+
+
+def test_rank_sections_compound_query_interleaves_secondary_clause(
+    fixture_router: Router,
+) -> None:
+    concepts = _get_concepts(fixture_router)
+    ranges = build_instrument_ranges(concepts)
+    start_doc, end_doc = ranges["uk/ukpga/1996/18"]
+    num_provisions = end_doc - start_doc
+
+    # Find doc offsets for s124 (clause 1 target) and s98 (clause 2 target).
+    era_coords = [concepts.doc(d).coordinate for d in range(start_doc, end_doc)]
+    s124_off = next(i for i, c in enumerate(era_coords) if c.endswith("/s124"))
+    s98_off = next(i for i, c in enumerate(era_coords) if c.endswith("/s98"))
+
+    def _fake_embed(text: str) -> np.ndarray:
+        vec = np.zeros(2, dtype=np.float32)
+        if "dismissal" in text.lower():
+            vec[1] = 1.0
+        else:
+            vec[0] = 1.0
+        return vec
+
+    def _fake_score(q_vec: np.ndarray, start: int, end: int) -> np.ndarray:
+        del start, end
+        scores = np.zeros(num_provisions, dtype=np.float32)
+        if q_vec[1] > 0.5:
+            scores[s98_off] = 10.0
+        else:
+            scores[s124_off] = 10.0
+        return scores
+
+    mock_store = MagicMock()
+    mock_store.score_rows.side_effect = _fake_score
+    mock_embedder = MagicMock()
+    mock_embedder.embed_query.side_effect = _fake_embed
+    mock_dense = MagicMock()
+    mock_dense.store = mock_store
+    mock_dense.embedder = mock_embedder
+
+    results = rank_sections(
+        "What is the compensatory award cap? And when is dismissal fair?",
+        "uk/ukpga/1996/18",
+        concepts=concepts,
+        ranges=ranges,
+        dense=mock_dense,
+    )
+    assert mock_embedder.embed_query.call_count == 3
+    scores = [score for _, score in results]
+    assert scores == sorted(scores, reverse=True)
+    top6 = [coord for coord, _ in results[:6]]
+    assert "uk/ukpga/1996/18/s124" in top6
+    assert "uk/ukpga/1996/18/s98" in top6
+
+
+def test_select_ranked_windows_reserves_extent_window_on_territorial_cue() -> None:
+    w_s5 = Window(
+        passage_id="P1",
+        coordinate="uk/ukpga/1980/58/s5",
+        heading="Limitation Act 1980, section 5 (Simple contract)",
+        text="An action founded on simple contract shall not be brought after six years.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s5",
+    )
+    extra = [
+        _make_window(
+            f"uk/ukpga/1980/58/s{10 + i}",
+            f"Contract claim limit detail {10 + i}.",
+            num=2 + i,
+        )
+        for i in range(9)
+    ]
+    w_s41_1 = Window(
+        passage_id="P11",
+        coordinate="uk/ukpga/1980/58/s41/1",
+        heading="Limitation Act 1980, section 41(1) (Short title, commencement and extent)",
+        text="(1) This Act may be cited as the Limitation Act 1980.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s41/1",
+    )
+    w_s41_3 = Window(
+        passage_id="P12",
+        coordinate="uk/ukpga/1980/58/s41/3",
+        heading="Limitation Act 1980, section 41(3) (Short title, commencement and extent)",
+        text="(3) Section 35 comes into force to the extent set out in the order.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s41/3",
+    )
+    w_s41_4 = Window(
+        passage_id="P13",
+        coordinate="uk/ukpga/1980/58/s41/4",
+        heading="Limitation Act 1980, section 41(4) (Short title, commencement and extent)",
+        text=(
+            "(4) Section 14(1) shall extend to Northern Ireland, but otherwise this Act "
+            "does not extend to Scotland or to Northern Ireland."
+        ),
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s41/4",
+    )
+    all_windows = [w_s5, *extra, w_s41_1, w_s41_3, w_s41_4]
+    ranked = [
+        ("uk/ukpga/1980/58/s5", 0.9),
+        *[(f"uk/ukpga/1980/58/s{10 + i}", 0.8 - i * 0.01) for i in range(9)],
+    ]
+
+    # Territorial cue reserves the territorial extent subsection s41/4 even if unranked.
+    sel_uk = select_ranked_windows(
+        all_windows,
+        ranked,
+        "What is the contract claim time limit in the UK, and does it cover all UK nations?",
+        budget_tokens=1500,
+        max_windows=8,
+    )
+    uk_coords = [w.coordinate for w in sel_uk.windows]
+    assert "uk/ukpga/1980/58/s5" in uk_coords
+    assert "uk/ukpga/1980/58/s41/4" in uk_coords
+    assert "uk/ukpga/1980/58/s41/1" not in uk_coords
+
+    # Without territorial cues, s41 is not reserved.
+    sel_plain = select_ranked_windows(
+        all_windows,
+        ranked,
+        "What is the simple contract claim time limit?",
+        budget_tokens=1500,
+        max_windows=8,
+    )
+    assert all("/s41" not in w.coordinate for w in sel_plain.windows)
+
+
+def test_select_ranked_windows_reserves_two_extent_windows_when_multiple_territorial() -> None:
+    extra = [
+        _make_window(f"uk/ukpga/1977/50/s{i}", f"Contract clause {i}.", num=i) for i in range(1, 10)
+    ]
+    w_s32_1 = Window(
+        passage_id="P10",
+        coordinate="uk/ukpga/1977/50/s32/1",
+        heading="Unfair Contract Terms Act 1977, section 32(1) (Citation and extent)",
+        text="(1) This Act may be cited as the Unfair Contract Terms Act 1977.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s32/1",
+    )
+    w_s32_2 = Window(
+        passage_id="P11",
+        coordinate="uk/ukpga/1977/50/s32/2",
+        heading="Unfair Contract Terms Act 1977, section 32(2) (Citation and extent)",
+        text="(2) Part I extends to England and Wales and Northern Ireland, not Scotland.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s32/2",
+    )
+    w_s32_3 = Window(
+        passage_id="P12",
+        coordinate="uk/ukpga/1977/50/s32/3",
+        heading="Unfair Contract Terms Act 1977, section 32(3) (Citation and extent)",
+        text="(3) Part II extends to Scotland only.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s32/3",
+    )
+    ranked = [(f"uk/ukpga/1977/50/s{i}", 0.9 - i * 0.01) for i in range(1, 10)]
+    sel = select_ranked_windows(
+        [*extra, w_s32_1, w_s32_2, w_s32_3],
+        ranked,
+        "Does this Act extend across Scotland and England and Wales?",
+        budget_tokens=1500,
+        max_windows=8,
+    )
+    coords = {w.coordinate for w in sel.windows}
+    assert "uk/ukpga/1977/50/s32/2" in coords
+    assert "uk/ukpga/1977/50/s32/3" in coords
+    assert "uk/ukpga/1977/50/s32/1" not in coords
+
+
+def test_select_ranked_windows_relaxes_exception_xrefs_and_follows_forward_schedule() -> None:
+    w_s2 = Window(
+        passage_id="P1",
+        coordinate="uk/ukpga/1977/50/s2/1",
+        heading="Unfair Contract Terms Act 1977, section 2(1) (Negligence liability)",
+        text="(1) A person cannot exclude liability for death resulting from negligence.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s2/1",
+    )
+    w_s3 = Window(
+        passage_id="P2",
+        coordinate="uk/ukpga/1977/50/s3/1",
+        heading="Unfair Contract Terms Act 1977, section 3(1) (Liability arising in contract)",
+        text="(1) Applies to standard written business contracts.",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s3/1",
+    )
+    # Cites 4 distinct sections (> 2) and forwards to Schedule 1.
+    w_s1 = Window(
+        passage_id="P3",
+        coordinate="uk/ukpga/1977/50/s1/2",
+        heading="Unfair Contract Terms Act 1977, section 1(2) (Scope of Part I)",
+        text=(
+            "(2) The operation of sections 2, 3 and 7 is subject to the exceptions "
+            "made by Schedule 1."
+        ),
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s1/2",
+    )
+    # Cites 4 distinct sections (> 2) and contains exception phrase.
+    w_s27 = Window(
+        passage_id="P4",
+        coordinate="uk/ukpga/1977/50/s27/1",
+        heading="Unfair Contract Terms Act 1977, section 27(1) (Choice of law clauses)",
+        text=(
+            "(1) Where English law applies only by choice, sections 2, 7, 16 and 21 do not operate."
+        ),
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/s27/1",
+    )
+    w_sch1_stub = Window(
+        passage_id="P5",
+        coordinate="uk/ukpga/1977/50/sch1",
+        heading="Unfair Contract Terms Act 1977, Schedule 1 (Scope of Sections 2, 3 and 7)",
+        text="Section 1(2).",
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/sch1",
+    )
+    w_sch1_p1 = Window(
+        passage_id="P6",
+        coordinate="uk/ukpga/1977/50/sch1/para1",
+        heading="Unfair Contract Terms Act 1977, Schedule 1(para1) (Scope of Sections 2, 3 and 7)",
+        text=(
+            "(1) Sections 2 and 3 of this Act do not extend to any contract of insurance "
+            "or interest in land."
+        ),
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/sch1/para1",
+    )
+    w_sch4_repeal = Window(
+        passage_id="P7",
+        coordinate="uk/ukpga/1977/50/sch4",
+        heading="Unfair Contract Terms Act 1977, Schedule 4 (Repeals)",
+        text=(
+            "Repeals of sections 1, 2, 3, 5, 6, 7, 12, 13, 15, 31, 43, 55 and 61 "
+            "are subject to savings."
+        ),
+        status=TemporalStatus.IN_FORCE,
+        version_date="2026-07-29",
+        source_url="https://example.com/sch4",
+    )
+    fillers = [
+        _make_window(f"uk/ukpga/1977/50/s{i}/1", f"Other contract negligence text {i}.", num=10 + i)
+        for i in range(4, 10)
+    ]
+    all_windows = [w_s1, w_s2, w_s3, *fillers, w_s27, w_sch1_stub, w_sch1_p1, w_sch4_repeal]
+    ranked = [
+        ("uk/ukpga/1977/50/s2", 0.95),
+        ("uk/ukpga/1977/50/s3", 0.90),
+        *[(f"uk/ukpga/1977/50/s{i}", 0.80 - i * 0.01) for i in range(4, 10)],
+        ("uk/ukpga/1977/50/s1", 0.30),
+        ("uk/ukpga/1977/50/s27", 0.25),
+        ("uk/ukpga/1977/50/sch4", 0.20),
+    ]
+
+    sel = select_ranked_windows(
+        all_windows,
+        ranked,
+        "Can a supplier exclude negligence? Identify exceptions where controls do not apply.",
+        budget_tokens=4000,
+        max_windows=8,
+    )
+    coords = {w.coordinate for w in sel.windows}
+    assert "uk/ukpga/1977/50/s2/1" in coords
+    assert "uk/ukpga/1977/50/s3/1" in coords
+    assert "uk/ukpga/1977/50/s1/2" in coords
+    assert "uk/ukpga/1977/50/s27/1" in coords
+    assert "uk/ukpga/1977/50/sch1/para1" in coords
+    assert "uk/ukpga/1977/50/sch1" not in coords
+    assert "uk/ukpga/1977/50/sch4" not in coords
+
+
+@pytest.mark.data
+def test_real_corpus_whole_act_extent_and_ucta_exceptions(real_data_root: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    store_dir = repo_root / "artefacts" / "store"
+    dense_dir = repo_root / "artefacts" / "dense" / "index"
+    models_dir = repo_root / "artefacts" / "models"
+    if not (store_dir.is_dir() and dense_dir.is_dir() and models_dir.is_dir()):
+        pytest.skip("requires built artefacts/store, artefacts/dense/index, and artefacts/models")
+
+    router = Router.from_path(real_data_root / "index", concepts=real_data_root / "concepts")
+    concepts = _get_concepts(router)
+    ranges = build_instrument_ranges(concepts)
+    store = open_store(store_dir)
+    dense_store = BinaryInt8Store.open(dense_dir, corpus_id=store.corpus_id)
+    embedder = load_model("bge-small-en-v1.5", str(models_dir))
+    dense = DenseRetriever(embedder, dense_store, concepts)
+
+    q1 = (
+        "What is the standard statutory time limit for bringing a simple breach of contract claim "
+        "in the UK, and does the Limitation Act 1980 govern claims across all UK nations?"
+    )
+    lim_rows = store.get("uk/ukpga/1980/58")
+    lim_windows = build_windows(Premise.from_records(lim_rows), lim_rows)
+    lim_ranked = rank_sections(
+        q1, "uk/ukpga/1980/58", concepts=concepts, ranges=ranges, dense=dense
+    )
+    for budget, mw in ((1500, 8), (4000, 12)):
+        lim_sel = select_ranked_windows(
+            lim_windows, lim_ranked, q1, budget_tokens=budget, max_windows=mw
+        )
+        lim_coords = {w.coordinate for w in lim_sel.windows}
+        assert "uk/ukpga/1980/58/s5" in lim_coords
+        assert "uk/ukpga/1980/58/s41/4" in lim_coords
+
+    q2 = (
+        "Under the Unfair Contract Terms Act 1977, can a commercial supplier exclude liability for "
+        "negligence in a standard written B2B contract? Identify the key statutory exceptions "
+        "where these controls do not apply."
+    )
+    ucta_rows = store.get("uk/ukpga/1977/50")
+    ucta_windows = build_windows(Premise.from_records(ucta_rows), ucta_rows)
+    ucta_ranked = rank_sections(
+        q2, "uk/ukpga/1977/50", concepts=concepts, ranges=ranges, dense=dense
+    )
+    ucta_sel_8 = select_ranked_windows(
+        ucta_windows, ucta_ranked, q2, budget_tokens=1500, max_windows=8
+    )
+    ucta_coords_8 = {w.coordinate for w in ucta_sel_8.windows}
+    assert "uk/ukpga/1977/50/s2/1" in ucta_coords_8
+    assert any(c.startswith("uk/ukpga/1977/50/s26/") for c in ucta_coords_8)
+    assert any(c.startswith("uk/ukpga/1977/50/s27/") for c in ucta_coords_8)
+    assert any(c.startswith("uk/ukpga/1977/50/sch1/") for c in ucta_coords_8)
+    assert any(c.startswith("uk/ukpga/1977/50/s1/") for c in ucta_coords_8)
+
+    ucta_sel = select_ranked_windows(
+        ucta_windows, ucta_ranked, q2, budget_tokens=4000, max_windows=12
+    )
+    ucta_coords = {w.coordinate for w in ucta_sel.windows}
+    assert {
+        "uk/ukpga/1977/50/s2/1",
+        "uk/ukpga/1977/50/s2/2",
+        "uk/ukpga/1977/50/s2/3",
+    } <= ucta_coords
+    assert any(c.startswith("uk/ukpga/1977/50/s26/") for c in ucta_coords)
+    assert any(c.startswith("uk/ukpga/1977/50/s27/") for c in ucta_coords)
+    assert any(c.startswith("uk/ukpga/1977/50/sch1/") for c in ucta_coords)
+    assert any(c.startswith("uk/ukpga/1977/50/s1/") for c in ucta_coords)

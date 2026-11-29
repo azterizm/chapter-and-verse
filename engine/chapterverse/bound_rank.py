@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from bisect import bisect_left
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from legal_rag_router.concepts import PRIOR_FLAGS, ConceptIndex, terms, unpack_tf
@@ -31,6 +31,7 @@ __all__ = [
     "expand_siblings",
     "parse_sibling_range",
     "rank_sections",
+    "split_subqueries",
 ]
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,43 @@ DEFAULT_RRF_K: Final[int] = 60
 MAX_SIBLINGS: Final[int] = 26
 MIN_PARTS_FOR_SIBLINGS: Final[int] = 5
 INSTRUMENT_COORD_PARTS: Final[int] = 4
+MAX_SUBQUERIES: Final[int] = 4
+MIN_CLAUSE_WORDS: Final[int] = 3
+_MAX_LIST_MARKER_DIGITS: Final[int] = 2
+
+_NON_SENTENCE_ABBREVS: Final[frozenset[str]] = frozenset(
+    {
+        "al",
+        "art",
+        "arts",
+        "cf",
+        "ch",
+        "eg",
+        "etc",
+        "ie",
+        "no",
+        "nos",
+        "para",
+        "paras",
+        "pt",
+        "reg",
+        "regs",
+        "s",
+        "sch",
+        "ss",
+        "v",
+        "vs",
+    }
+)
+_SENTENCE_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"([.?!;]+)\s+")
+_CLAUSE_CONJ_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:,\s*|\s+)(?:and|but)\s+(?=(?:does|do|did|is|are|was|were|can|could"
+    r"|will|would|shall|should|may|might|has|have|had|what|when|where|why"
+    r"|how|which|who|whom|whose|whether|identify|explain|list|describe"
+    r"|state|specify)\b)",
+    re.IGNORECASE,
+)
+_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9]+")
 
 
 def _build_ranges_fast(
@@ -300,30 +338,85 @@ def _prior_factor(
     return factor
 
 
-def rank_sections(
+def _word_count(text: str) -> int:
+    return len(_WORD_RE.findall(text))
+
+
+def _is_sentence_boundary(text: str, m: re.Match[str]) -> bool:
+    after = text[m.end() :]
+    if after.lstrip("\"\u201c'\u2018").startswith("("):
+        return False
+    punct = m.group(1)
+    if ";" in punct or "?" in punct or "!" in punct:
+        return True
+    tok_m = re.search(r"([A-Za-z0-9]+)$", text[: m.start()])
+    if tok_m is None:
+        return False
+    tok = tok_m.group(1).lower()
+    if (
+        tok in _NON_SENTENCE_ABBREVS
+        or len(tok) == 1
+        or (tok.isdigit() and len(tok) <= _MAX_LIST_MARKER_DIGITS)
+    ):
+        return False
+    return bool(re.match(r"^[\"\u201c'\u2018]?[A-Z]", after))
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    for m in _SENTENCE_BOUNDARY_RE.finditer(text):
+        if not _is_sentence_boundary(text, m):
+            continue
+        left = text[start : m.end()].strip()
+        right = text[m.end() :].strip()
+        if _word_count(left) >= MIN_CLAUSE_WORDS and _word_count(right) >= MIN_CLAUSE_WORDS:
+            parts.append(left)
+            start = m.end()
+    tail = text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_on_conjunction(sentence: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    for m in _CLAUSE_CONJ_RE.finditer(sentence):
+        left = sentence[start : m.start()].strip(" ,;")
+        right = sentence[m.end() :].strip()
+        if _word_count(left) >= MIN_CLAUSE_WORDS and _word_count(right) >= MIN_CLAUSE_WORDS:
+            parts.append(left)
+            start = m.end()
+    tail = sentence[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def split_subqueries(query: str) -> list[str]:
+    """Split a compound or multi-sentence query into sub-query clauses."""
+    stripped = query.strip()
+    if not stripped:
+        return []
+    clauses: list[str] = []
+    for sent in _split_sentences(stripped):
+        clauses.extend(_split_on_conjunction(sent))
+    deduped = list(dict.fromkeys(c for c in clauses if c))
+    if len(deduped) <= 1:
+        return [stripped]
+    return deduped[:MAX_SUBQUERIES]
+
+
+def _rank_sections_single(
     query: str,
-    instrument: str,
+    doc_range: tuple[int, int],
     *,
     concepts: ConceptIndex,
-    ranges: InstrumentRanges | Mapping[str, tuple[int, int]] | None = None,
-    dense: DenseRetriever | None = None,
-    policy: DiscoveryPolicy = DEFAULT_DISCOVERY,
-    rrf_k: int = DEFAULT_RRF_K,
+    dense: DenseRetriever | None,
+    policy: DiscoveryPolicy,
+    rrf_k: int,
 ) -> list[tuple[Coordinate, float]]:
-    """Restricted ranking of provisions inside a named instrument (requirements R2, R7).
-
-    Computes BM25F using parameters from ``DEFAULT_DISCOVERY`` over the instrument's
-    contiguous provision document range. When ``dense`` is available, computes exact
-    float32 dequantised dot products over those rows and fuses with RRF. Applies the same
-    prior factor discovery applies (with regional lifts) before final ranking.
-    Deterministic ties broken by doc id.
-    """
-    doc_range: tuple[int, int] | None = None
-    if isinstance(ranges, (InstrumentRanges, Mapping)):
-        doc_range = ranges.get(instrument)
-    if doc_range is None or doc_range[0] >= doc_range[1]:
-        return []
-
     bm25_scores = _score_bm25f(query, doc_range, concepts, policy)
     dense_ranked = _score_dense(query, doc_range, dense)
     penalties = _effective_prior_penalties(query, policy)
@@ -349,6 +442,81 @@ def rank_sections(
     ]
     adjusted_bm25.sort(key=lambda item: (-item[0], item[1]))
     return [(concepts.doc(doc_id).coordinate, score) for score, doc_id in adjusted_bm25]
+
+
+def _interleave_rankings(
+    ranked_lists: Sequence[Sequence[tuple[Coordinate, float]]],
+    rrf_k: int,
+) -> list[tuple[Coordinate, float]]:
+    seen: set[Coordinate] = set()
+    out: list[tuple[Coordinate, float]] = []
+    max_len = max((len(lst) for lst in ranked_lists), default=0)
+    for idx in range(max_len):
+        for lst in ranked_lists:
+            if idx < len(lst):
+                coord, _ = lst[idx]
+                if coord not in seen:
+                    seen.add(coord)
+                    out.append((coord, 1.0 / (rrf_k + len(out) + 1)))
+    return out
+
+
+def rank_sections(
+    query: str,
+    instrument: str,
+    *,
+    concepts: ConceptIndex,
+    ranges: InstrumentRanges | Mapping[str, tuple[int, int]] | None = None,
+    dense: DenseRetriever | None = None,
+    policy: DiscoveryPolicy = DEFAULT_DISCOVERY,
+    rrf_k: int = DEFAULT_RRF_K,
+) -> list[tuple[Coordinate, float]]:
+    """Restricted ranking of provisions inside a named instrument (requirements R2, R7).
+
+    Computes BM25F using parameters from ``DEFAULT_DISCOVERY`` over the instrument's
+    contiguous provision document range. When ``dense`` is available, computes exact
+    float32 dequantised dot products over those rows and fuses with RRF. Applies the same
+    prior factor discovery applies (with regional lifts) before final ranking.
+    For compound queries, ranks each clause and round-robin interleaves with the full
+    query so secondary clauses are not starved. Deterministic ties broken by doc id.
+    """
+    doc_range: tuple[int, int] | None = None
+    if isinstance(ranges, (InstrumentRanges, Mapping)):
+        doc_range = ranges.get(instrument)
+    if doc_range is None or doc_range[0] >= doc_range[1]:
+        return []
+
+    subqueries = split_subqueries(query)
+    if not subqueries:
+        return []
+    if len(subqueries) == 1:
+        return _rank_sections_single(
+            subqueries[0],
+            doc_range,
+            concepts=concepts,
+            dense=dense,
+            policy=policy,
+            rrf_k=rrf_k,
+        )
+
+    queries = list(dict.fromkeys([query.strip(), *subqueries]))
+    ranked_lists = [
+        res
+        for q in queries
+        if (
+            res := _rank_sections_single(
+                q,
+                doc_range,
+                concepts=concepts,
+                dense=dense,
+                policy=policy,
+                rrf_k=rrf_k,
+            )
+        )
+    ]
+    if not ranked_lists:
+        return []
+    return _interleave_rankings(ranked_lists, rrf_k)
 
 
 def parse_sibling_range(query: str, start_label: str) -> list[str] | None:

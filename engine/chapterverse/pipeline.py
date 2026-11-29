@@ -210,10 +210,59 @@ UNTRIMMED_MIN_CHARS: Final = 2 * CONTEXT_MARGIN_CHARS
 """Windows longer than this stay untrimmed when the full text fits inside the budget."""
 UNTRIMMED_MAX_CHARS: Final = 3200
 """Upper bound on untrimmed long windows so massive schedules remain highlight-trimmed."""
+EXTENT_RESERVE_WINDOWS: Final = 2
+"""Maximum window slots reserved for extent provisions on territorial queries."""
+MAX_EXCEPTION_XREF_PROMOTIONS: Final = 3
+"""Maximum cross-referencing exception/scope sections promoted when query asks about exceptions."""
+RELAXED_XREF_MAX_CITED: Final = 8
+"""Relaxed citation-count threshold for exception/scope xrefs (still filters repeal tables)."""
+_STUB_WINDOW_MAX_CHARS: Final = 25
+_XREF_BASE_MAX_CITED: Final = 2
+_MIN_WINDOWS_TWO_EXTENT: Final = 4
 MAX_CONTEXT_COORDINATES: Final = 10
 """Previous-turn coordinates accepted as routing context."""
 _REL_SUBSECTION: Final = re.compile(
     r"\b(?:subsection|paragraph|sub-paragraph)\s*\(([0-9A-Za-z]+)\)",
+    re.IGNORECASE,
+)
+_EXTENT_CUE_RE: Final = re.compile(
+    r"\b(?:uk|u\.k\.(?!\w)|united\s+kingdom|great\s+britain|scotland|scottish"
+    r"|northern\s+ireland|england|english|wales|welsh|nations?|jurisdictions?"
+    r"|jurisdictional|extend(?:s|ed|ing)?|extent|territorial|territor(?:y|ies))\b",
+    re.IGNORECASE,
+)
+_EXTENT_HEADING_RE: Final = re.compile(r"\bextent\b", re.IGNORECASE)
+_TERRITORIAL_TEXT_RE: Final = re.compile(
+    r"\b(?:extends?|extending)\s+(?:only\s+)?to\b|\bdoes\s+not\s+extend\b"
+    r"|\bdo\s+not\s+extend\b|\b(?:scotland|northern\s+ireland|england|wales"
+    r"|united\s+kingdom|great\s+britain)\b",
+    re.IGNORECASE,
+)
+_TERRITORIAL_VERB_RE: Final = re.compile(
+    r"\b(?:extends?|extending)\s+(?:only\s+)?to\b|\bdoes\s+not\s+extend\b|\bdo\s+not\s+extend\b",
+    re.IGNORECASE,
+)
+_EXCEPTION_CUE_RE: Final = re.compile(
+    r"\b(?:exceptions?|exclud(?:e[sd]?|ing)|exclusions?|exempt(?:s|ed|ing|ion|ions)?"
+    r"|carve-?outs?|do\s+not\s+apply|does\s+not\s+apply|did\s+not\s+apply"
+    r"|not\s+apply|scope|outside|disappl(?:y|ies|ied))\b",
+    re.IGNORECASE,
+)
+_EXCEPTION_HEADING_RE: Final = re.compile(
+    r"\b(?:scope|exceptions?|exclud(?:ed?|ing)|exclusions?|exempt(?:ion)?"
+    r"|saving|savings|choice\s+of\s+law|international|application|outside)\b",
+    re.IGNORECASE,
+)
+_EXCEPTION_TEXT_RE: Final = re.compile(
+    r"\b(?:do\s+not\s+apply|does\s+not\s+apply|do\s+not\s+extend|does\s+not\s+extend"
+    r"|do\s+not\s+operate|does\s+not\s+operate|does\s+not\s+affect|do\s+not\s+affect"
+    r"|subject\s+to\s+(?:the\s+)?exceptions?|not\s+subject\s+to"
+    r"|except(?:ed)?\s+(?:by|from|in|where)|save\s+(?:as|in\s+relation)"
+    r"|exempt(?:ed)?\s+from|excluded\s+from)\b",
+    re.IGNORECASE,
+)
+_REPEAL_AMEND_HEADING_RE: Final = re.compile(
+    r"\b(?:repeals?|revocations?|amendments?\s+of\s+enactments?|consequential\s+amendments?)\b",
     re.IGNORECASE,
 )
 
@@ -364,26 +413,147 @@ def _term_overlap(text: str, terms: frozenset[str]) -> int:
     return sum(1 for t in terms if t in lowered or (len(t) >= 5 and t[:5] in lowered))  # noqa: PLR2004
 
 
-def _intra_instrument_xrefs(
+_XrefScore = tuple[int, int, int, int, int]
+
+
+def _section_root(sec_coord: Coordinate) -> Coordinate:
+    inst = instrument_coordinate(sec_coord)
+    prefix = f"{inst}/"
+    if not sec_coord.startswith(prefix):
+        return sec_coord
+    first_seg = sec_coord[len(prefix) :].split("/", 1)[0]
+    return f"{inst}/{first_seg}"
+
+
+def _is_stub_section(sec_windows: Sequence[tuple[int, Window]]) -> bool:
+    return bool(sec_windows) and all(
+        len(w.text.strip()) <= _STUB_WINDOW_MAX_CHARS for _, w in sec_windows
+    )
+
+
+def _score_exception_window(w: Window, terms: frozenset[str], top_hits: int) -> _XrefScore:
+    head_exc = int(bool(_EXCEPTION_HEADING_RE.search(w.heading)))
+    text_exc = int(bool(_EXCEPTION_TEXT_RE.search(w.text)))
+    h_ov = _term_overlap(w.heading, terms)
+    t_ov = _term_overlap(w.text, terms)
+    return (head_exc, text_exc, top_hits, h_ov, t_ov)
+
+
+def _resolve_forward_targets(
+    canonical: str,
+    src_sec: Coordinate,
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+) -> list[Coordinate]:
+    inst = instrument_coordinate(src_sec)
+    base_tail = canonical.split("/", 1)[0]
+    base_sec = section_coordinate(f"{inst}/{canonical}")
+    if base_tail.startswith("sch"):
+        if canonical != base_tail and base_sec in by_sec:
+            return [base_sec]
+        sch_root = f"{inst}/{base_tail}"
+        sub_prefix = f"{sch_root}/"
+        children = [s for s in by_sec if s.startswith(sub_prefix)]
+        if children and (sch_root not in by_sec or _is_stub_section(by_sec[sch_root])):
+            return children
+        return [sch_root] if sch_root in by_sec else []
+    return [base_sec] if base_sec in by_sec else []
+
+
+def _collect_forward_xrefs(
+    source_secs: Sequence[Coordinate],
+    top_five: set[Coordinate],
+    terms: frozenset[str],
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+) -> dict[Coordinate, _XrefScore]:
+    forward_scores: dict[Coordinate, _XrefScore] = {}
+    for src_sec in source_secs:
+        for _, src_w in by_sec.get(src_sec, ()):
+            if _REPEAL_AMEND_HEADING_RE.search(src_w.heading):
+                continue
+            for m in find_citations(src_w.text):
+                if not m.canonical or is_relative(m.canonical):
+                    continue
+                for target_sec in _resolve_forward_targets(m.canonical, src_sec, by_sec):
+                    if target_sec == src_sec or target_sec in top_five:
+                        continue
+                    target_wins = by_sec.get(target_sec, ())
+                    if not target_wins or _is_stub_section(target_wins):
+                        continue
+                    if any(_REPEAL_AMEND_HEADING_RE.search(tw.heading) for _, tw in target_wins):
+                        continue
+                    is_sch = _section_root(target_sec).rsplit("/", 1)[-1].startswith("sch")
+                    is_scope_head = any(
+                        _EXCEPTION_HEADING_RE.search(tw.heading) for _, tw in target_wins
+                    )
+                    if not (is_sch or is_scope_head):
+                        continue
+                    best = max(_score_exception_window(tw, terms, 1) for _, tw in target_wins)
+                    prev = forward_scores.get(target_sec)
+                    if prev is None or best > prev:
+                        forward_scores[target_sec] = best
+    return forward_scores
+
+
+def _select_exception_promotions(
+    backward_scores: Mapping[Coordinate, _XrefScore],
+    forward_scores: Mapping[Coordinate, _XrefScore],
+    ordered_secs: Sequence[Coordinate],
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+) -> list[Coordinate]:
+    top_five = set(ordered_secs[:5])
+    covered_roots = {_section_root(s) for s in top_five}
+    rank_pos = {sec: pos for pos, sec in enumerate(ordered_secs)}
+
+    def _sort_key(item: tuple[Coordinate, _XrefScore]) -> tuple[int, int, int, int, int]:
+        sec, sc = item
+        return (
+            int(_section_root(sec) in covered_roots),
+            -(sc[0] + sc[1]),
+            -sc[2],
+            -(sc[3] + sc[4]),
+            rank_pos.get(sec, len(ordered_secs)),
+        )
+
+    sorted_back = [
+        sec
+        for sec, _ in sorted(backward_scores.items(), key=_sort_key)
+        if sec in by_sec and sec not in top_five
+    ]
+    promoted: list[Coordinate] = []
+    seen_roots: set[Coordinate] = set()
+    for sec in sorted_back:
+        root = _section_root(sec)
+        if root not in seen_roots:
+            promoted.append(sec)
+            seen_roots.add(root)
+            if len(promoted) >= MAX_EXCEPTION_XREF_PROMOTIONS:
+                break
+    for sec in sorted_back:
+        if len(promoted) >= MAX_EXCEPTION_XREF_PROMOTIONS:
+            break
+        if sec not in promoted:
+            promoted.append(sec)
+
+    promoted_set = set(promoted)
+    sorted_fwd = [
+        sec
+        for sec, _ in sorted(forward_scores.items(), key=_sort_key)
+        if sec in by_sec and sec not in top_five and sec not in promoted_set
+    ]
+    promoted.extend(sorted_fwd[:1])
+    return promoted
+
+
+def _collect_backward_xrefs(
     windows: Sequence[Window],
-    ordered_secs: list[Coordinate],
+    top_tails: Mapping[str, Coordinate],
     terms: frozenset[str],
     *,
-    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
-) -> tuple[list[Coordinate], frozenset[int]]:
-    """Find 1-hop intra-instrument cross-references to the top 3 ranked sections.
-
-    Returns ``(updated_ordered_secs, citing_window_indices)``. At most one targeted citing
-    section (citing <= 2 distinct sections in that window and overlapping the query) that is not
-    already in the top 5 ranked sections is promoted into position 3 so related opt-out or
-    exception provisions (e.g. WTR 1998 reg.5 citing reg.4) are reached.
-    """
-    del by_sec
-    top_secs = ordered_secs[:3]
-    top_tails = {s.rsplit("/", 1)[-1]: s for s in top_secs}
+    exception_mode: bool,
+) -> tuple[dict[Coordinate, _XrefScore], set[int]]:
+    max_cited = RELAXED_XREF_MAX_CITED if exception_mode else _XREF_BASE_MAX_CITED
     citing_windows: set[int] = set()
-    citing_sec_score: dict[Coordinate, tuple[int, int]] = {}
-
+    citing_sec_score: dict[Coordinate, _XrefScore] = {}
     for idx, w in enumerate(windows):
         sec = section_coordinate(w.coordinate)
         cited_secs = {
@@ -391,33 +561,96 @@ def _intra_instrument_xrefs(
             for m in find_citations(w.text)
             if m.canonical and not is_relative(m.canonical)
         }
-        if any(t in top_tails and top_tails[t] != sec for t in cited_secs):
-            citing_windows.add(idx)
-            if len(cited_secs) <= 2:  # noqa: PLR2004 - exclude omnibus exception lists
-                h_ov = _term_overlap(w.heading, terms)
-                t_ov = _term_overlap(w.text, terms)
-                if h_ov + t_ov >= 1:
-                    prev = citing_sec_score.get(sec, (-1, -1))
-                    if (h_ov, t_ov) > prev:
-                        citing_sec_score[sec] = (h_ov, t_ov)
+        if not any(t in top_tails and top_tails[t] != sec for t in cited_secs):
+            continue
+        citing_windows.add(idx)
+        if len(cited_secs) > max_cited:
+            continue
+        if exception_mode:
+            if _REPEAL_AMEND_HEADING_RE.search(w.heading) or (
+                len(w.text.strip()) <= _STUB_WINDOW_MAX_CHARS
+            ):
+                continue
+            top_hits = sum(1 for t in top_tails if t in cited_secs and top_tails[t] != sec)
+            score = _score_exception_window(w, terms, top_hits)
+            if score[0] + score[1] + score[3] + score[4] < 1:
+                continue
+        else:
+            h_ov = _term_overlap(w.heading, terms)
+            t_ov = _term_overlap(w.text, terms)
+            if h_ov + t_ov < 1:
+                continue
+            score = (0, 0, 0, h_ov, t_ov)
+        prev = citing_sec_score.get(sec)
+        if prev is None or score > prev:
+            citing_sec_score[sec] = score
+    return citing_sec_score, citing_windows
 
-    top_five = set(ordered_secs[:5])
-    rank_pos = {sec: pos for pos, sec in enumerate(ordered_secs)}
-    if len(ordered_secs) <= ROUND2_BREADTH_SECTIONS:
+
+def _intra_instrument_xrefs(
+    windows: Sequence[Window],
+    ordered_secs: list[Coordinate],
+    terms: frozenset[str],
+    *,
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+    query: str = "",
+) -> tuple[list[Coordinate], frozenset[int]]:
+    """Find 1-hop intra-instrument cross-references to the top 3 ranked sections.
+
+    Returns ``(updated_ordered_secs, citing_window_indices)``. By default at most one targeted
+    citing section (citing <= 2 distinct sections in that window and overlapping the query) not
+    already in the top 5 is promoted into position 3. When ``query`` asks about exceptions,
+    exclusions or scope, the omnibus threshold and promotion cap are relaxed (up to 3
+    cross-referencing sections plus 1-hop forward schedule/scope links).
+    """
+    exception_mode = bool(_EXCEPTION_CUE_RE.search(query))
+    top_secs = ordered_secs[:3]
+    top_tails = {s.rsplit("/", 1)[-1]: s for s in top_secs}
+    citing_sec_score, citing_windows = _collect_backward_xrefs(
+        windows, top_tails, terms, exception_mode=exception_mode
+    )
+
+    if (not exception_mode and len(ordered_secs) <= ROUND2_BREADTH_SECTIONS) or (
+        exception_mode and len(by_sec) <= ROUND2_BREADTH_SECTIONS
+    ):
         return list(ordered_secs), frozenset(citing_windows)
-    candidates = [
-        sec
-        for sec, _score in sorted(
-            citing_sec_score.items(),
-            key=lambda kv: (-kv[1][0], -kv[1][1], rank_pos.get(kv[0], len(ordered_secs))),
+
+    if exception_mode:
+        forward_sources = list(
+            dict.fromkeys(
+                [
+                    *top_secs,
+                    *(sec for sec, sc in citing_sec_score.items() if sc[0] > 0 or sc[1] > 0),
+                ]
+            )
         )
-        if sec in rank_pos and sec not in top_five
-    ]
+        forward_scores = _collect_forward_xrefs(
+            forward_sources, set(ordered_secs[:5]), terms, by_sec
+        )
+        promotions = _select_exception_promotions(
+            citing_sec_score, forward_scores, ordered_secs, by_sec
+        )
+    else:
+        top_five = set(ordered_secs[:5])
+        rank_pos = {sec: pos for pos, sec in enumerate(ordered_secs)}
+        candidates = [
+            sec
+            for sec, _ in sorted(
+                citing_sec_score.items(),
+                key=lambda kv: (-kv[1][3], -kv[1][4], rank_pos.get(kv[0], len(ordered_secs))),
+            )
+            if sec in rank_pos and sec not in top_five
+        ]
+        promotions = candidates[:1]
+
     updated = list(ordered_secs)
-    for extra in candidates[:1]:
+    insert_at = min(3, len(updated))
+    for extra in promotions:
         if extra in updated:
             updated.remove(extra)
-        updated.insert(min(3, len(updated)), extra)
+            insert_at = min(insert_at, len(updated))
+        updated.insert(insert_at, extra)
+        insert_at += 1
     return updated, frozenset(citing_windows)
 
 
@@ -484,11 +717,68 @@ def _order_section_windows(
     return ordered
 
 
+def _extent_reserved_items(
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+    ordered_secs: Sequence[Coordinate],
+    terms: frozenset[str],
+    query: str,
+    max_windows: int,
+) -> list[tuple[int, Window, tuple[int, int] | None]]:
+    if max_windows < 2 or not _EXTENT_CUE_RE.search(query):  # noqa: PLR2004
+        return []
+    rank_pos = {sec: pos for pos, sec in enumerate(ordered_secs)}
+    extent_secs = [
+        sec
+        for sec, wins in by_sec.items()
+        if any(_EXTENT_HEADING_RE.search(w.heading) for _, w in wins)
+    ]
+    if not extent_secs:
+        return []
+    extent_secs.sort(key=lambda s: rank_pos.get(s, len(ordered_secs)))
+
+    def _extent_score(idx_w: tuple[int, Window]) -> tuple[bool, int, int, int, int, int]:
+        idx, w = idx_w
+        _, distinct, matches = highlight_span(w.text, terms)
+        verb_hits = len(_TERRITORIAL_VERB_RE.findall(w.text))
+        terr_hits = len(_TERRITORIAL_TEXT_RE.findall(w.text))
+        return (
+            w.status is TemporalStatus.IN_FORCE,
+            verb_hits,
+            terr_hits,
+            distinct,
+            matches,
+            -idx,
+        )
+
+    cap = min(EXTENT_RESERVE_WINDOWS, max(1, max_windows - 1))
+    picks: list[tuple[int, Window, tuple[int, int] | None]] = []
+    if len(extent_secs) == 1:
+        wins = sorted(by_sec[extent_secs[0]], key=_extent_score, reverse=True)
+        terr_wins = sum(1 for _, w in wins if _TERRITORIAL_TEXT_RE.search(w.text))
+        want = min(cap, max(1, terr_wins)) if max_windows >= _MIN_WINDOWS_TWO_EXTENT else 1
+        for idx, w in wins[:want]:
+            span, _, _ = highlight_span(w.text, terms)
+            picks.append((idx, w, span))
+        return picks
+
+    for sec in extent_secs[:cap]:
+        idx, w = max(by_sec[sec], key=_extent_score)
+        span, _, _ = highlight_span(w.text, terms)
+        picks.append((idx, w, span))
+    return picks
+
+
 def _group_section_windows(
     windows: Sequence[Window],
     ranked_sections: Sequence[tuple[Coordinate, float]],
     terms: frozenset[str],
-) -> list[list[tuple[int, Window, tuple[int, int] | None]]]:
+    *,
+    query: str = "",
+    max_windows: int = MAX_PROMPT_WINDOWS,
+) -> tuple[
+    list[list[tuple[int, Window, tuple[int, int] | None]]],
+    list[tuple[int, Window, tuple[int, int] | None]],
+]:
     by_sec: dict[Coordinate, list[tuple[int, Window]]] = {}
     for idx, w in enumerate(windows):
         by_sec.setdefault(section_coordinate(w.coordinate), []).append((idx, w))
@@ -514,12 +804,13 @@ def _group_section_windows(
                 ordered_secs.append(sec_coord)
 
     if not ordered_secs:
-        return []
+        return [], []
 
     ordered_secs, citing_windows = _intra_instrument_xrefs(
-        windows, ordered_secs, terms, by_sec=by_sec
+        windows, ordered_secs, terms, by_sec=by_sec, query=query
     )
-    return [
+    reserved_items = _extent_reserved_items(by_sec, ordered_secs, terms, query, max_windows)
+    section_lists = [
         _order_section_windows(
             by_sec[sec_coord],
             terms,
@@ -528,6 +819,7 @@ def _group_section_windows(
         )
         for sec_coord in ordered_secs
     ]
+    return section_lists, reserved_items
 
 
 def _add_round3_depth(
@@ -571,6 +863,7 @@ def _add_round4_remaining(
             if not progressed:
                 return
 
+    _round_robin(cap=1)
     _round_robin(cap=TOP_SECTION_WINDOWS)
     _round_robin(cap=None)
 
@@ -585,10 +878,25 @@ def _premise_passage(passage: Passage, window: Window) -> Passage:
     return dataclasses.replace(passage, text=trimmed, limbs=())
 
 
+def _fill_tail_rank_order(
+    section_lists: list[list[tuple[int, Window, tuple[int, int] | None]]],
+    chosen: dict[int, Window],
+    max_windows: int,
+    try_add: Callable[[int, Window, tuple[int, int] | None], bool],
+) -> None:
+    for sec in section_lists:
+        if len(chosen) >= max_windows:
+            return
+        for item in sec:
+            if not try_add(*item) and len(chosen) >= max_windows:
+                return
+
+
 def _allocate_ranked_windows(
     section_lists: list[list[tuple[int, Window, tuple[int, int] | None]]],
     max_windows: int,
     budget_tokens: int,
+    reserved_items: Sequence[tuple[int, Window, tuple[int, int] | None]] = (),
 ) -> tuple[dict[int, Window], int]:
     chosen: dict[int, Window] = {}
     used = 0
@@ -617,6 +925,13 @@ def _allocate_ranked_windows(
         used += cost
         return True
 
+    if reserved_items:
+        try_add(*section_lists[0][0])
+        for item in reserved_items:
+            if len(chosen) >= max_windows:
+                break
+            try_add(*item)
+
     # Round 1: top section gets up to TOP_SECTION_WINDOWS windows
     for item in section_lists[0][:TOP_SECTION_WINDOWS]:
         if not try_add(*item) and len(chosen) >= max_windows:
@@ -635,12 +950,7 @@ def _allocate_ranked_windows(
         _add_round3_depth(section_lists, chosen, max_windows, try_add)
         _add_round4_remaining(section_lists, chosen, max_windows, try_add)
     else:
-        for sec in section_lists:
-            if len(chosen) >= max_windows:
-                break
-            for item in sec:
-                if not try_add(*item) and len(chosen) >= max_windows:
-                    break
+        _fill_tail_rank_order(section_lists, chosen, max_windows, try_add)
 
     return chosen, used
 
@@ -672,11 +982,15 @@ def select_ranked_windows(
         return Selection(_renumber(windows), "all", len(windows), full)
 
     terms = query_terms(query)
-    section_lists = _group_section_windows(windows, ranked_sections, terms)
+    section_lists, reserved_items = _group_section_windows(
+        windows, ranked_sections, terms, query=query, max_windows=max_windows
+    )
     if not section_lists:
         return select_windows(windows, query, budget_tokens=budget_tokens, max_windows=max_windows)
 
-    chosen, used = _allocate_ranked_windows(section_lists, max_windows, budget_tokens)
+    chosen, used = _allocate_ranked_windows(
+        section_lists, max_windows, budget_tokens, reserved_items=reserved_items
+    )
     if not chosen:
         return select_windows(windows, query, budget_tokens=budget_tokens, max_windows=max_windows)
 
