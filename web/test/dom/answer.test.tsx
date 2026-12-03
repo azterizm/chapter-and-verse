@@ -702,6 +702,75 @@ describe("QuoteBlock and extractive answers", () => {
     }
   });
 
+  it("polls immediately on visibilitychange when returning to a visible tab", async () => {
+    const originalFetch = globalThis.fetch;
+    const visibilityDesc = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let pollCount = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/health")) {
+        pollCount += 1;
+        return new Response(
+          JSON.stringify({
+            status: "ok",
+            corpus_id: "ukpga",
+            snapshot: "2026-09-28",
+            model:
+              pollCount === 1
+                ? { ready: false, warming: true, warming_for_s: 35, estimated_ready_s: 406 }
+                : { ready: true, warming: false, warming_for_s: null, estimated_ready_s: null },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    vi.useFakeTimers();
+    try {
+      const w1 = makeWindow();
+      const turn = makeTurn({
+        sentences: [],
+        windows: [w1],
+        extractive: {
+          type: "extractive",
+          reason: "provider_warming",
+          windows: [w1],
+        },
+      });
+      const { onReplace } = renderTurn(turn);
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(pollCount).toBe(1);
+      expect(onReplace).not.toHaveBeenCalled();
+
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await Promise.resolve();
+      });
+
+      expect(pollCount).toBe(2);
+      expect(onReplace).toHaveBeenCalledTimes(1);
+      expect(onReplace).toHaveBeenCalledWith({
+        oldTurnId: 1,
+        query: turn.query,
+        question: turn.query,
+        choice: null,
+        autoRetry: true,
+      });
+    } finally {
+      if (visibilityDesc) {
+        Object.defineProperty(document, "visibilityState", visibilityDesc);
+      } else {
+        Reflect.deleteProperty(document, "visibilityState");
+      }
+      vi.useRealTimers();
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   it("caps warming auto-retries at 2 and shows manual Try again button", async () => {
     const originalFetch = globalThis.fetch;
     const fetchMock = vi.fn(async () => new Response("Not found", { status: 404 }));

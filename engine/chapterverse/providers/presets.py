@@ -66,6 +66,7 @@ REJECTED_PARAMS: Final[Mapping[str, frozenset[str]]] = types.MappingProxyType(
         "vercel": frozenset({"top_k", "min_p", "chat_template_kwargs"}),
         "gemini": frozenset({"top_k", "min_p", "presence_penalty", "seed", "chat_template_kwargs"}),
         "modal": frozenset(),
+        "nvidia": frozenset(),
     }
 )
 

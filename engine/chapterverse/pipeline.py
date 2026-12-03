@@ -2491,6 +2491,15 @@ class Pipeline:
 
     # ------------------------------------------------------------------ generation
 
+    def _select_modal_kv(self, gen_ready: Sequence[str], stream: _Stream) -> bool | None:
+        """Return True for Modal KV, False for chat rotation, or None if cold with no fallback."""
+        if self.modal_kv is None or gen_ready[0] != self.modal_kv.provider:
+            return False
+        if self.modal_kv.probe():
+            return True
+        stream.outcome.failures.append(f"{self.modal_kv.provider}:warming")
+        return False if len(gen_ready) > 1 else None
+
     def _answer(
         self,
         request: AskRequest,
@@ -2550,16 +2559,11 @@ class Pipeline:
                 stream, sentence, by_id=by_id, read=read, provisions=provisions, masked=masked
             )
 
-        use_modal = self.modal_kv is not None and gen_ready[0] == self.modal_kv.provider
+        use_modal = self._select_modal_kv(gen_ready, stream)
+        if use_modal is None:
+            spans = self._extractive(stream, request, windows, "provider_warming", query=norm_text)
+            return "extractive", (), (), spans
         generator: ChatContinuationGenerator | ModalPathGenerator | None = None
-        if use_modal:
-            assert self.modal_kv is not None  # noqa: S101 - checked above
-            if not self.modal_kv.probe():  # cold: the probe starts it; answer meanwhile
-                stream.outcome.failures.append(f"{self.modal_kv.provider}:warming")
-                spans = self._extractive(
-                    stream, request, windows, "provider_warming", query=norm_text
-                )
-                return "extractive", (), (), spans
         try:
             if use_modal:
                 assert self.modal_kv is not None  # noqa: S101 - checked above

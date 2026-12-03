@@ -110,7 +110,7 @@ uv run --with modal==1.2.6 modal run deploy/modal/serve.py::get_mask_processor -
 
 Settings in `serve.py`:
 
-- One L40S, `max_containers=1`, `scaledown_window=120`, `startup_timeout=1800`.
+- One L40S, `max_containers=1`, `scaledown_window=300`, `startup_timeout=1800`.
 - SGLang 0.5.21, model `Vishva007/Qwen3.8-27B-W4A16-AutoRound-GPTQ` at revision `1b9d56b428e9f841d7ad566f87660b5f47553c97`.
 - The flags are the stop 78 measured flags (`--mem-fraction-static 0.85 --reasoning-parser qwen3 --context-length 65536`), plus `--enable-custom-logit-processor`. That flag takes effect only for a request that carries `custom_logit_processor` (the generator's token ban fallback under `steering="inject"`). Judge requests carry none, so the measured judge path is unchanged.
 - The server image adds `legal-rag-verifier==0.5.0`, a pure Python package with no dependencies. The serialised mask refers to its class by module path, so the server needs the package to load it.
@@ -118,7 +118,7 @@ Settings in `serve.py`:
 
 Names can be changed with `CV_MODAL_APP`, `CV_WEIGHTS_VOLUME` and `CV_MODAL_SECRET`, set in the shell that runs `modal`. They are copied into the image environment so the container sees the same values.
 
-Cost: a cold start is about 406 s of L40S, about $0.25 with overhead, plus 120 s idle before scale-down. Operator runs go through the ledger:
+Cost: a cold start is about 406 s of L40S, about $0.25 with overhead, plus 300 s idle before scale-down. Operator runs go through the ledger:
 
 ```
 python deploy/modal/ledger.py status

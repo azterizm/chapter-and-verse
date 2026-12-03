@@ -143,13 +143,21 @@ function WarmingCard({
     };
 
     void checkHealth(false);
-    const pollId = window.setInterval(() => {
+    const checkIfStillWithinWindow = () => {
       if (Date.now() - startedAt >= WARMING_TIMEOUT_MS) {
         setTimedOut(true);
         return;
       }
       void checkHealth(true);
-    }, WARMING_POLL_INTERVAL_MS);
+    };
+    const pollId = window.setInterval(checkIfStillWithinWindow, WARMING_POLL_INTERVAL_MS);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        checkIfStillWithinWindow();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     const tickId = window.setInterval(() => {
       setElapsedS((prev) => prev + 1);
@@ -158,6 +166,7 @@ function WarmingCard({
     return () => {
       active = false;
       ctl.abort();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(pollId);
       window.clearInterval(tickId);
     };

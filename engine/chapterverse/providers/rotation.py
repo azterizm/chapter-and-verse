@@ -46,12 +46,14 @@ from chapterverse.providers.ledger import (
 from chapterverse.providers.openai_compat import (
     GEMINI_MODEL,
     MODAL_COLD_START_ESTIMATE_S,
+    NVIDIA_MODEL,
     VERCEL_MODEL,
     ProviderWarming,
     make_cloudflare,
     make_gemini,
     make_groq,
     make_modal,
+    make_nvidia,
     make_vercel,
 )
 
@@ -120,8 +122,10 @@ class RotationConfig:
     vercel_key_env: str = "AI_GATEWAY_API_KEY"
     gemini_key_env: str = "GEMINI_API_KEY"
     modal_key_env: str = "MODAL_API_KEY"
+    nvidia_key_env: str = "NVIDIA_API_KEY"
     vercel_model: str = VERCEL_MODEL
     gemini_model: str = GEMINI_MODEL
+    nvidia_model: str = NVIDIA_MODEL
     vercel_thinking_off_effort: str | None = None
     gemini_thinking_off_effort: str | None = None
     skipped: tuple[tuple[str, str], ...] = ()
@@ -155,8 +159,10 @@ class RotationConfig:
             vercel_key = settings.vercel_key_env
             gemini_key = settings.gemini_key_env
             modal_key = settings.modal_api_key_env
+            nvidia_key = settings.nvidia_api_key_env
             vercel_model = settings.vercel_model or VERCEL_MODEL
             gemini_model = settings.gemini_model or GEMINI_MODEL
+            nvidia_model = settings.nvidia_model or NVIDIA_MODEL
             vercel_effort = settings.vercel_thinking_off_effort
             gemini_effort = settings.gemini_thinking_off_effort
         else:
@@ -166,8 +172,10 @@ class RotationConfig:
             vercel_key = "AI_GATEWAY_API_KEY"
             gemini_key = "GEMINI_API_KEY"
             modal_key = "MODAL_API_KEY"
+            nvidia_key = "NVIDIA_API_KEY"
             vercel_model = env.get("VERCEL_MODEL", "").strip() or VERCEL_MODEL
             gemini_model = env.get("GEMINI_MODEL", "").strip() or GEMINI_MODEL
+            nvidia_model = env.get("NVIDIA_MODEL", "").strip() or NVIDIA_MODEL
             vercel_effort = env.get("VERCEL_THINKING_OFF_EFFORT", "").strip() or None
             gemini_effort = env.get("GEMINI_THINKING_OFF_EFFORT", "").strip() or None
         groq_key, cf_key = keys
@@ -179,16 +187,18 @@ class RotationConfig:
                 return str(exc)
 
         reasons: dict[str, str] = {}
-        if (why := has(groq_key)) is not None:
-            reasons["groq"] = why
+        for name, var in (
+            ("groq", groq_key),
+            ("vercel", vercel_key),
+            ("gemini", gemini_key),
+            ("nvidia", nvidia_key),
+        ):
+            if (why := has(var)) is not None:
+                reasons[name] = why
         if account is None:
             reasons["cloudflare"] = "CLOUDFLARE_ACCOUNT_ID is not set"
         elif (why := has(cf_key)) is not None:
             reasons["cloudflare"] = why
-        if (why := has(vercel_key)) is not None:
-            reasons["vercel"] = why
-        if (why := has(gemini_key)) is not None:
-            reasons["gemini"] = why
         if modal_url is None:
             reasons["modal"] = "MODAL_URL is not set"
         elif (why := has(modal_key)) is not None:
@@ -204,8 +214,10 @@ class RotationConfig:
             vercel_key_env=vercel_key,
             gemini_key_env=gemini_key,
             modal_key_env=modal_key,
+            nvidia_key_env=nvidia_key,
             vercel_model=vercel_model,
             gemini_model=gemini_model,
+            nvidia_model=nvidia_model,
             vercel_thinking_off_effort=vercel_effort,
             gemini_thinking_off_effort=gemini_effort,
             skipped=tuple((n, reasons[n]) for n in listed if n in reasons),
@@ -336,6 +348,15 @@ class ProviderRotation:
                     make_modal(
                         config.modal_url,
                         key_env=config.modal_key_env,
+                        ledger=shared,
+                        **kw,
+                    )
+                )
+            elif name == "nvidia":
+                built.append(
+                    make_nvidia(
+                        model=config.nvidia_model,
+                        key_env=config.nvidia_key_env,
                         ledger=shared,
                         **kw,
                     )

@@ -53,7 +53,14 @@ from chapterverse.pipeline import (
     merge_calls,
     select_windows,
 )
-from chapterverse.providers import ProviderRotation, ProviderWarming, make_cloudflare, make_groq
+from chapterverse.providers import (
+    ProviderRotation,
+    ProviderWarming,
+    make_cloudflare,
+    make_groq,
+    make_modal,
+    make_nvidia,
+)
 from chapterverse.providers.presets import JUDGE_PRESET_NAME
 from chapterverse.ratelimit import DailyBudgetCounts, InMemoryDailyBudget, InMemoryDailyCap
 from chapterverse.templates import clarify_event
@@ -599,6 +606,100 @@ def test_modal_kv_path_not_used_while_groq_serves(
     events, _ = run(make(fixture_router, store, rotation, modal_kv=kv), S124_QUERY)
     assert len(rotation.generate_requests) == 1
     assert of(events, SentenceEvent)
+
+
+@respx.mock
+def test_modal_warming_falls_back_to_nvidia_for_judge_and_generation(
+    fixture_router: Router, store: CountingStore
+) -> None:
+    env = {
+        "MODAL_API_KEY": "modal_test",
+        "NVIDIA_API_KEY": "nvapi-test",
+    }
+    respx.get("https://example--sglang-serve.modal.run/health").mock(
+        return_value=httpx.Response(503)
+    )
+    nvidia_route = respx.post("https://integrate.api.nvidia.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "model": "private/nvidia/nemotron-3.5-super-120b-a12b",
+                    "choices": [{"message": {"content": GOOD1}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "model": "private/nvidia/nemotron-3.5-super-120b-a12b",
+                    "choices": [
+                        {
+                            "message": {"content": '{"label": "supported", "passage": 2}'},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 8},
+                },
+            ),
+        ]
+    )
+    rotation = ProviderRotation(
+        [
+            make_modal(
+                "https://example--sglang-serve.modal.run",
+                environ=env,
+                sleep=lambda _s: None,
+                auto_warm_poll=False,
+            ),
+            make_nvidia(environ=env, sleep=lambda _s: None),
+        ],
+        generate=["modal", "nvidia"],
+        judge=["modal", "nvidia"],
+    )
+    kv = ModalKV(make_backend=lambda: CharBackend({}), probe=lambda: False)
+    events, outcome = run(make(fixture_router, store, rotation, modal_kv=kv), S124_QUERY)
+    assert outcome.mode == "generated"
+    assert [s.sentence.verdict for s in of(events, SentenceEvent)] == ["supported"]
+    assert not of(events, ExtractiveEvent)
+    assert nvidia_route.call_count == 2
+    assert [(c.provider, c.purpose) for c in receipt(events).fact.calls] == [
+        ("nvidia", "generate"),
+        ("nvidia", "judge"),
+    ]
+
+
+@respx.mock
+def test_modal_warming_plus_nvidia_failure_shows_warming_timer(
+    fixture_router: Router, store: CountingStore
+) -> None:
+    env = {
+        "MODAL_API_KEY": "modal_test",
+        "NVIDIA_API_KEY": "nvapi-test",
+    }
+    respx.get("https://example--sglang-serve.modal.run/health").mock(
+        return_value=httpx.Response(503)
+    )
+    respx.post("https://integrate.api.nvidia.com/v1/chat/completions").mock(
+        return_value=httpx.Response(503, json={"error": "unavailable"})
+    )
+    rotation = ProviderRotation(
+        [
+            make_modal(
+                "https://example--sglang-serve.modal.run",
+                environ=env,
+                sleep=lambda _s: None,
+                auto_warm_poll=False,
+            ),
+            make_nvidia(environ=env, sleep=lambda _s: None, retries=0),
+        ],
+        generate=["modal", "nvidia"],
+        judge=["modal", "nvidia"],
+    )
+    events, outcome = run(make(fixture_router, store, rotation), S124_QUERY)
+    assert outcome.mode == "extractive"
+    assert of(events, ExtractiveEvent)[0].reason == "provider_warming"
+    assert of(events, NoticeEvent)[0].code == "provider_warming"
 
 
 # ---------------------------------------------------------------------- disconnect, errors

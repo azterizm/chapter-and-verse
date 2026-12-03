@@ -14,6 +14,7 @@ from chapterverse.contracts import ChatMessage, ChatProvider, ChatRequest, Provi
 from chapterverse.providers.ledger import InMemoryLedger
 from chapterverse.providers.openai_compat import (
     GEMINI_MODEL,
+    NVIDIA_MODEL,
     VERCEL_MODEL,
     OpenAICompatProvider,
     ProviderWarming,
@@ -21,6 +22,7 @@ from chapterverse.providers.openai_compat import (
     make_gemini,
     make_groq,
     make_modal,
+    make_nvidia,
     make_vercel,
     normalise_finish,
     rejoin_continuation,
@@ -1102,3 +1104,60 @@ def test_modal_warm_poller_fast_fails_without_extra_health_probe() -> None:
         assert health.call_count == 1
     finally:
         provider.close()
+
+
+NVIDIA_KEY = "nvapi-TESTSECRETnvidia12345"
+NVIDIA_ENV = {"NVIDIA_API_KEY": NVIDIA_KEY}
+NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models"
+NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+
+
+@respx.mock
+def test_nvidia_nim_headers_model_alias_and_429_mapping() -> None:
+    provider = make_nvidia(environ=NVIDIA_ENV, sleep=lambda _s: None)
+    assert isinstance(provider, ChatProvider)
+    assert provider.model_id == NVIDIA_MODEL
+    assert NVIDIA_KEY not in repr(provider) + repr(provider.adapter)
+
+    respx.get(NVIDIA_MODELS_URL).mock(
+        return_value=httpx.Response(200, json={"data": [{"id": NVIDIA_MODEL}]})
+    )
+    assert NVIDIA_MODEL in provider.list_models()
+
+    route = respx.post(NVIDIA_CHAT_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=reply("ENTAIL", model="private/nvidia/nemotron-3.5-super-120b-a12b"),
+        )
+    )
+    result = provider.complete(judge_request(MESSAGES))
+    assert result.text == "ENTAIL"
+    assert result.provider == "nvidia"
+    assert route.calls.last.request.headers["nvcf-poll-seconds"] == "3600"
+    body = sent(route)
+    assert body["model"] == NVIDIA_MODEL
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in body
+    assert body["top_k"] == 20
+    assert body["min_p"] == 0.0
+    assert body["presence_penalty"] == 1.5
+    assert body["seed"] == 0
+
+    respx.post(NVIDIA_CHAT_URL).mock(
+        return_value=httpx.Response(
+            429, headers={"retry-after": "9"}, json={"error": {"message": f"rate {NVIDIA_KEY}"}}
+        )
+    )
+    with pytest.raises(ProviderUnavailable) as caught_rate:
+        provider.complete(short())
+    assert caught_rate.value.kind == "rate_limit"
+    assert caught_rate.value.retry_after_s == 9.0
+    assert NVIDIA_KEY not in caught_rate.value.detail
+
+    respx.post(NVIDIA_CHAT_URL).mock(
+        return_value=httpx.Response(429, json={"error": {"message": "Insufficient credits"}})
+    )
+    with pytest.raises(ProviderUnavailable) as caught_quota:
+        provider.complete(short())
+    assert caught_quota.value.kind == "quota"
+    assert caught_quota.value.retry_after_s == 3600.0

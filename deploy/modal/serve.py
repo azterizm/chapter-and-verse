@@ -21,7 +21,7 @@ Endpoints (OpenAI-compatible plus SGLang native), all behind ``Authorization: Be
 
 Guards against runaway spend:
 
-- exactly one container (``max_containers=1``), scale to zero after 120 s idle;
+- exactly one container (``max_containers=1``), scale to zero after 300 s idle;
 - ``startup_timeout=1800``: SGLang loads weights and captures CUDA graphs for several minutes;
   Modal's 300 s default killed the first stop-78 launch in a crash loop;
 - weights come from a Modal Volume with ``HF_HUB_OFFLINE=1``; the server never downloads;
@@ -121,7 +121,7 @@ def download_weights() -> dict[str, object]:
     volumes={HF_HOME: weights},
     gpu=GPU,
     max_containers=1,
-    scaledown_window=120,
+    scaledown_window=300,
     startup_timeout=1800,
     secrets=[api_key],
 )

@@ -30,11 +30,14 @@ from chapterverse.providers.ledger import (
 )
 from chapterverse.providers.openai_compat import (
     GEMINI_MODEL,
+    NVIDIA_MODEL,
     VERCEL_MODEL,
     ProviderWarming,
     make_cloudflare,
     make_gemini,
     make_groq,
+    make_modal,
+    make_nvidia,
     make_vercel,
 )
 from chapterverse.providers.pinning import (
@@ -621,7 +624,7 @@ def test_generation_cards() -> None:
     assert not request_settings("modal", "short", "generate").measured
     assert REJECTED_PARAMS["groq"] == {"top_k", "min_p", "chat_template_kwargs"}
     rows = describe()
-    assert len(rows) == 20
+    assert len(rows) == 24
     assert sum(r["measured"] for r in rows) == 2  # modal judge, both modes
     req_ = judge_request([{"role": "user", "content": "x"}])
     assert (req_.purpose, req_.seed, req_.max_tokens) == ("judge", 0, 1024)
@@ -980,3 +983,113 @@ def test_from_config_falls_through_to_vercel_and_gemini_and_pin_check() -> None:
     assert checks["gemini"].pinned
     assert pin_rot.is_pinned("vercel")
     assert pin_rot.is_pinned("gemini")
+
+
+@respx.mock
+def test_nvidia_config_pin_warming_fallback_and_modal_flip_back() -> None:
+    env = {
+        "GEN_PROVIDERS": "groq,modal,nvidia",
+        "JUDGE_PROVIDERS": "modal,nvidia",
+        "MODAL_URL": "https://example--sglang-serve.modal.run",
+        "MODAL_API_KEY": "modal_test",
+        "NVIDIA_API_KEY": "nvapi-test",
+        "NVIDIA_MODEL": NVIDIA_MODEL,
+    }
+    cfg = RotationConfig.from_env(env)
+    assert cfg.generate == ("modal", "nvidia")
+    assert cfg.judge == ("modal", "nvidia")
+    assert cfg.nvidia_model == NVIDIA_MODEL
+
+    health_route = respx.get("https://example--sglang-serve.modal.run/health").mock(
+        side_effect=[
+            httpx.Response(503),
+            httpx.Response(200),
+        ]
+    )
+    modal_chat = respx.post("https://example--sglang-serve.modal.run/v1/chat/completions").mock(
+        return_value=_completion("ENTAIL")
+    )
+    nvidia_chat = respx.post("https://integrate.api.nvidia.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "private/nvidia/nemotron-3.5-super-120b-a12b",
+                "choices": [{"message": {"content": "ENTAIL"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+    )
+
+    # Cold Modal wakes up and falls back to NVIDIA while warming; once Modal is ok, flips back.
+    modal_provider = make_modal(
+        "https://example--sglang-serve.modal.run",
+        environ=env,
+        sleep=lambda _s: None,
+        auto_warm_poll=False,
+    )
+    nvidia_provider = make_nvidia(environ=env, sleep=lambda _s: None)
+    rot = ProviderRotation(
+        [modal_provider, nvidia_provider],
+        generate=["modal", "nvidia"],
+        judge=["modal", "nvidia"],
+    )
+
+    first = rot.complete(judge_request([{"role": "user", "content": "check"}]))
+    assert first.provider == "nvidia"
+    assert health_route.call_count == 1
+    assert nvidia_chat.call_count == 1
+    assert modal_chat.call_count == 0
+    assert rot.model_status()["warming"] is True
+
+    # Simulate Modal becoming healthy (what the warm poller or next probe sees).
+    assert modal_provider.probe_if_warming() is True
+    assert rot.model_status()["warming"] is False
+
+    second = rot.complete(judge_request([{"role": "user", "content": "check"}]))
+    assert second.provider == "modal"
+    assert modal_chat.call_count == 1
+    assert nvidia_chat.call_count == 1
+
+    # Cold Modal + failing NVIDIA still carries ProviderWarming("modal") for warming timer UI.
+    respx.get("https://example--sglang-serve.modal.run/health").mock(
+        return_value=httpx.Response(503)
+    )
+    respx.post("https://integrate.api.nvidia.com/v1/chat/completions").mock(
+        return_value=httpx.Response(503, json={"error": "down"})
+    )
+    cold_modal = make_modal(
+        "https://example--sglang-serve.modal.run",
+        environ=env,
+        sleep=lambda _s: None,
+        auto_warm_poll=False,
+    )
+    broken_nvidia = make_nvidia(environ=env, sleep=lambda _s: None, retries=0)
+    rot_fail = ProviderRotation(
+        [cold_modal, broken_nvidia], generate=["modal", "nvidia"], judge=["modal", "nvidia"]
+    )
+    with pytest.raises(AllProvidersUnavailable) as caught:
+        rot_fail.complete(judge_request([{"role": "user", "content": "check"}]))
+    assert any(
+        isinstance(f, ProviderWarming) and f.provider == "modal" for f in caught.value.failures
+    )
+
+    # Pin check pins nvidia cleanly even with the private/ non-vl reply model string.
+    respx.get("https://integrate.api.nvidia.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": NVIDIA_MODEL}]})
+    )
+    respx.post("https://integrate.api.nvidia.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "model": "private/nvidia/nemotron-3.5-super-120b-a12b",
+                "choices": [{"message": {"content": "Paris."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+    )
+    pin_rot = ProviderRotation(
+        [make_nvidia(environ=env, sleep=lambda _s: None)], generate=["nvidia"]
+    )
+    checks = run_daily_check(pin_rot)
+    assert checks["nvidia"].pinned
+    assert pin_rot.is_pinned("nvidia")

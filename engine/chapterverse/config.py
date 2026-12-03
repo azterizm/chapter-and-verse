@@ -133,6 +133,8 @@ class Settings:
     """``VERCEL_MODEL``: optional model id override for Vercel AI Gateway."""
     gemini_model: str | None = None
     """``GEMINI_MODEL``: optional model id override for Google AI Studio."""
+    nvidia_model: str | None = None
+    """``NVIDIA_MODEL``: optional model id override for NVIDIA NIM."""
     vercel_thinking_off_effort: str | None = None
     """``VERCEL_THINKING_OFF_EFFORT``: optional ``reasoning_effort`` when thinking is off."""
     gemini_thinking_off_effort: str | None = None
@@ -143,6 +145,7 @@ class Settings:
     vercel_key_env: str = "AI_GATEWAY_API_KEY"
     gemini_key_env: str = "GEMINI_API_KEY"
     modal_api_key_env: str = "MODAL_API_KEY"
+    nvidia_api_key_env: str = "NVIDIA_API_KEY"
 
     def __repr__(self) -> str:
         shown = {
@@ -164,6 +167,7 @@ class Settings:
             "answer_budget_s": self.answer_budget_s,
             "vercel_model": self.vercel_model,
             "gemini_model": self.gemini_model,
+            "nvidia_model": self.nvidia_model,
             "vercel_thinking_off_effort": self.vercel_thinking_off_effort,
             "gemini_thinking_off_effort": self.gemini_thinking_off_effort,
             "groq_api_key_env": self.groq_api_key_env,
@@ -171,6 +175,7 @@ class Settings:
             "vercel_key_env": self.vercel_key_env,
             "gemini_key_env": self.gemini_key_env,
             "modal_api_key_env": self.modal_api_key_env,
+            "nvidia_api_key_env": self.nvidia_api_key_env,
         }
         return "Settings(" + ", ".join(f"{k}={v!r}" for k, v in shown.items()) + ")"
 
@@ -227,6 +232,7 @@ class Settings:
             answer_budget_s=_positive_float(env, "ANSWER_BUDGET_S", DEFAULT_ANSWER_BUDGET_S),
             vercel_model=_optional(env, "VERCEL_MODEL"),
             gemini_model=_optional(env, "GEMINI_MODEL"),
+            nvidia_model=_optional(env, "NVIDIA_MODEL"),
             vercel_thinking_off_effort=_optional(env, "VERCEL_THINKING_OFF_EFFORT"),
             gemini_thinking_off_effort=_optional(env, "GEMINI_THINKING_OFF_EFFORT"),
         )

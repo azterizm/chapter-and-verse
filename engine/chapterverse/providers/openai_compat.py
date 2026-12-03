@@ -78,6 +78,8 @@ __all__ = [
     "GROQ_BASE_URL",
     "GROQ_MODEL",
     "MODAL_COLD_START_ESTIMATE_S",
+    "NVIDIA_BASE_URL",
+    "NVIDIA_MODEL",
     "VERCEL_BASE_URL",
     "VERCEL_MODEL",
     "WARM_MAX_WAIT_S",
@@ -87,6 +89,7 @@ __all__ = [
     "GeminiAdapter",
     "GroqAdapter",
     "ModalAdapter",
+    "NvidiaAdapter",
     "OpenAICompatProvider",
     "ProviderWarming",
     "VercelAdapter",
@@ -94,6 +97,7 @@ __all__ = [
     "make_gemini",
     "make_groq",
     "make_modal",
+    "make_nvidia",
     "make_vercel",
     "normalise_finish",
     "rejoin_continuation",
@@ -107,6 +111,8 @@ VERCEL_BASE_URL: Final = "https://ai-gateway.vercel.sh/v1"
 VERCEL_MODEL: Final = "alibaba/qwen3.5-flash"
 GEMINI_BASE_URL: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
 GEMINI_MODEL: Final = "gemini-3-flash-preview"
+NVIDIA_BASE_URL: Final = "https://integrate.api.nvidia.com/v1"
+NVIDIA_MODEL: Final = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 DEFAULT_SHORT_READ_TIMEOUT_S: Final = 12.0
 DEFAULT_SHORT_READ_TIMEOUTS: Final[Mapping[Purpose, float]] = types.MappingProxyType(
@@ -312,6 +318,14 @@ class Adapter:
     def secrets(self) -> tuple[str, ...]:
         """Non-key values to scrub from details (the Cloudflare account id)."""
         return ()
+
+    def extra_headers(self) -> Mapping[str, str]:
+        """Extra request headers required by a provider."""
+        return {}
+
+    def matches_reply_model(self, got: str) -> bool:
+        """Whether the reply ``model`` field matches :attr:`request_model`."""
+        return _model_matches(self.request_model, got)
 
     def thinking_fields(self, *, thinking: bool, prefill: bool) -> dict[str, Any]:
         """The thinking switch. ``prefill``: a native prefill is being continued."""
@@ -588,6 +602,64 @@ class GeminiAdapter(Adapter):
         return "rate_limit", retry if retry is not None else 60.0, None
 
 
+class NvidiaAdapter(Adapter):
+    name = "nvidia"
+    request_model = NVIDIA_MODEL
+    model_id = NVIDIA_MODEL
+    key_env = "NVIDIA_API_KEY"
+    prefill_capable = False
+    native_prefill = False
+    timeout = httpx.Timeout(60.0, connect=5.0)
+    short_read_timeouts: Mapping[Purpose, float] | None = DEFAULT_SHORT_READ_TIMEOUTS
+
+    def __init__(
+        self,
+        *,
+        model: str = NVIDIA_MODEL,
+        key_env: str = "NVIDIA_API_KEY",
+        base_url: str = NVIDIA_BASE_URL,
+        short_read_timeouts: Mapping[Purpose, float] | float | None = DEFAULT_SHORT_READ_TIMEOUTS,
+    ) -> None:
+        clean = model.strip()
+        if not clean:
+            raise ConfigError("NVIDIA_MODEL is empty")
+        self.request_model = clean
+        self.model_id = clean
+        self.key_env = key_env
+        self._base = base_url.rstrip("/")
+        self.short_read_timeouts = (
+            DEFAULT_SHORT_READ_TIMEOUTS
+            if short_read_timeouts is DEFAULT_SHORT_READ_TIMEOUTS
+            else _normalize_short_timeouts(short_read_timeouts)
+        )
+
+    def base_url(self) -> str:
+        return self._base
+
+    def extra_headers(self) -> Mapping[str, str]:
+        return {"NVCF-POLL-SECONDS": "3600"}
+
+    def matches_reply_model(self, got: str) -> bool:
+        if _model_matches(self.request_model, got):
+            return True
+
+        def norm_nvidia(s: str) -> str:
+            return s.strip().lower().removeprefix("private/").replace("-vl-", "-")
+
+        return _model_matches(norm_nvidia(self.request_model), norm_nvidia(got))
+
+    def classify_429(self, headers: Mapping[str, str], text: str, now: float) -> ErrorOutcome:
+        del now
+        lowered = text.lower()
+        if any(
+            s in lowered
+            for s in ("insufficient", "quota", "credit", "billing", "balance", "budget", "monthly")
+        ):
+            return "quota", 3600.0, 3600.0
+        retry = parse_retry_after(headers.get("retry-after"))
+        return "rate_limit", retry if retry is not None else 30.0, None
+
+
 class ModalAdapter(Adapter):
     name = "modal"
     request_model = JUDGE_PRESET.model
@@ -840,7 +912,11 @@ class OpenAICompatProvider:
         return key
 
     def _headers(self, key: str) -> dict[str, str]:
-        return {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        return {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            **self.adapter.extra_headers(),
+        }
 
     def _scrub(self, text: str, key: str) -> str:
         return _scrub(text, (key, *self.adapter.secrets()))
@@ -1119,11 +1195,7 @@ class OpenAICompatProvider:
         if not isinstance(out, dict):
             raise TypeError("malformed chat completion: the body is not an object")
         got_model = out.get("model")
-        if (
-            isinstance(got_model, str)
-            and got_model
-            and not _model_matches(a.request_model, got_model)
-        ):
+        if isinstance(got_model, str) and got_model and not a.matches_reply_model(got_model):
             raise ProviderUnavailable(
                 self.name, "model_changed", detail=f"reply model {got_model[:80]!r}"
             )
@@ -1246,6 +1318,21 @@ def make_gemini(
             short_read_timeouts=short_read_timeouts,
             thinking_off_effort=thinking_off_effort,
         ),
+        ledger=ledger,
+        **kwargs,
+    )
+
+
+def make_nvidia(
+    *,
+    model: str = NVIDIA_MODEL,
+    key_env: str = "NVIDIA_API_KEY",
+    ledger: QuotaLedger | None = None,
+    short_read_timeouts: Mapping[Purpose, float] | float | None = DEFAULT_SHORT_READ_TIMEOUTS,
+    **kwargs: Any,
+) -> OpenAICompatProvider:
+    return OpenAICompatProvider(
+        NvidiaAdapter(model=model, key_env=key_env, short_read_timeouts=short_read_timeouts),
         ledger=ledger,
         **kwargs,
     )
