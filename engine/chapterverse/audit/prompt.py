@@ -49,7 +49,9 @@ __all__ = [
     "ABSTAIN_TEXT",
     "CHARS_PER_TOKEN",
     "CONTEXT_MARGIN_CHARS",
+    "DEONTIC_STEER_NOTE",
     "ELLIPSIS",
+    "FIGURE_STEER_NOTE",
     "INJECT_TEMPLATE",
     "MODE_RULES",
     "PASSAGE_TEMPLATE",
@@ -91,9 +93,12 @@ SYSTEM_TEMPLATE: Final = (
     'or "the text provided" in your sentences (the [P#] ids are citation marks only).\n'
     "- You may name a section, subsection or paragraph only when the passage it cites names it, "
     "and must still cite with [P#]. Never write an SI number or any other citation.\n"
-    "- State figures, dates, and any attached qualifier or condition (such as 'subject to', "
-    "'unless', 'except', 'maximum', 'average', or 'at least') in the same sentence, and "
-    "include all relevant entitlements or exemptions shown across the passages.\n"
+    "- State figures, dates, and any attached qualifier or condition (such as 'limit', "
+    "'not exceed', 'maximum', 'at least', 'lower of', 'subject to', 'unless', or 'except') "
+    "in the same sentence, and "
+    "cover any relevant exceptions, overriding limits, extensions, postponements, "
+    "entitlements, exemptions, or territorial limits shown across the passages.\n"
+    "- Keep prohibitions as 'cannot' or 'must not' (do not flip 'shall not' to 'must').\n"
     "- Placeholders like [PERSON 1] stand for people the user named and must be kept as written.\n"
     "- When the law shown does not settle the question, say what it does settle (cited) and "
     f'then write exactly "{ABSTAIN_TEXT}", once, as the last sentence.\n'
@@ -104,7 +109,10 @@ SYSTEM_TEMPLATE: Final = (
 )
 
 MODE_RULES: Final[Mapping[ChatMode, str]] = {
-    "short": "Answer directly in a few plain sentences, without headings or lists.",
+    "short": (
+        "Answer directly in plain sentences, concisely covering the relevant provisions "
+        "without headings or lists."
+    ),
     "synthesis": (
         "Answer directly in one or two plain paragraphs that bring the relevant provisions "
         "together, without headings or lists."
@@ -128,10 +136,22 @@ STEER_NOTE: Final = (
 )
 """Written into the context once per answer after a sentence fails the passage-reference rules."""
 QUALIFIER_STEER_NOTE: Final = (
-    "\n\n(Keep any statutory qualifier or condition such as 'subject to', 'unless', 'except', "
-    "'maximum', 'average', or 'at least' in the same sentence as the figure.)\n\n"
+    "\n\n(Keep the statutory qualifier in the same sentence as the figure: use the statute's "
+    "limit/cap/maximum/'not exceed' wording for upper limits, 'at least'/'minimum' for lower "
+    "limits, 'lower of'/'whichever is' for comparisons, and 'subject to'/'unless'/'except' "
+    "for conditions.)\n\n"
 )
 """Written into the context once per answer after a sentence drops a figure's qualifier."""
+DEONTIC_STEER_NOTE: Final = (
+    "\n\n(Match the passage's obligation, prohibition, or permission: keep 'shall not' / "
+    "'no action shall' as 'cannot' or 'must not', never rewrite it as 'must'.)\n\n"
+)
+"""Written into the context once per answer after a sentence flips statutory modality."""
+FIGURE_STEER_NOTE: Final = (
+    "\n\n(State only one list item, date branch, or figure per sentence, using that item's "
+    "own wording; never combine figures from different sub-paragraphs in one sentence.)\n\n"
+)
+"""Written into the context once per answer after a sentence misaligns a figure across items."""
 
 _TEMPLATE_PARTS: Final = {
     "system": SYSTEM_TEMPLATE,
@@ -145,6 +165,8 @@ _TEMPLATE_PARTS: Final = {
     "inject": INJECT_TEMPLATE,
     "steer": STEER_NOTE,
     "qualifier_steer": QUALIFIER_STEER_NOTE,
+    "deontic_steer": DEONTIC_STEER_NOTE,
+    "figure_steer": FIGURE_STEER_NOTE,
     "ellipsis": ELLIPSIS,
     "margin": CONTEXT_MARGIN_CHARS,
 }

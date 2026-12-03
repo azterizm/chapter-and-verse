@@ -33,6 +33,7 @@ from chapterverse.bound_rank import (
 )
 from chapterverse.contracts import (
     RouteEvent,
+    SourcesEvent,
     TemporalStatus,
     TextStore,
     Window,
@@ -1204,3 +1205,462 @@ def test_real_corpus_whole_act_extent_and_ucta_exceptions(real_data_root: Path) 
     assert any(c.startswith("uk/ukpga/1977/50/s27/") for c in ucta_coords)
     assert any(c.startswith("uk/ukpga/1977/50/sch1/") for c in ucta_coords)
     assert any(c.startswith("uk/ukpga/1977/50/s1/") for c in ucta_coords)
+
+
+def _heading_window(
+    coord: str,
+    heading: str,
+    text: str,
+    num: int = 1,
+    status: TemporalStatus = TemporalStatus.IN_FORCE,
+) -> Window:
+    return Window(
+        passage_id=f"P{num}",
+        coordinate=coord,
+        heading=heading,
+        text=text,
+        status=status,
+        version_date="2026-07-29",
+        source_url=f"https://example.com/{coord}",
+    )
+
+
+def test_select_ranked_windows_demotes_non_operative_and_ignores_external_xrefs() -> None:
+    query = "How long do I have to sue in tort?"
+    w_s2 = _heading_window(
+        "uk/ukpga/1980/58/s2",
+        "Limitation Act 1980, section 2 (Time limit for actions founded on tort)",
+        "An action founded on tort shall not be brought after six years.",
+        num=1,
+    )
+    w_ext_cite = _heading_window(
+        "uk/ukpga/1980/58/s11B/2",
+        "Limitation Act 1980, section 11B(2) (Actions against insurers etc)",
+        (
+            "(2) An action under section 2 of the Automated and Electric Vehicles Act 2018 "
+            "may not be brought after long delay in tort."
+        ),
+        num=2,
+    )
+    w_belong = _heading_window(
+        "uk/ukpga/1980/58/s27A/5",
+        "Limitation Act 1980, section 27A(5) (Proceeds of crime)",
+        "(5) Property belonging to another under section 3(2) of this Act.",
+        num=3,
+    )
+    w_s3 = _heading_window(
+        "uk/ukpga/1980/58/s3/1",
+        "Limitation Act 1980, section 3(1) (Successive conversions)",
+        "(1) Further conversion of a chattel: six years.",
+        num=4,
+    )
+    w_sch3 = _heading_window(
+        "uk/ukpga/1980/58/sch3/para8",
+        "Limitation Act 1980, Schedule 3(para8) (Consequential Amendments)",
+        "Consequential amendment on tort.",
+        num=5,
+    )
+    fillers = [
+        _heading_window(
+            f"uk/ukpga/1980/58/s{50 + i}/1",
+            f"Limitation Act 1980, section {50 + i}(1) (Other tort rule {i})",
+            f"Other tort provision {i}.",
+            num=10 + i,
+        )
+        for i in range(6)
+    ]
+    all_windows = [w_s2, w_s3, w_ext_cite, w_belong, w_sch3, *fillers]
+    ranked = [
+        ("uk/ukpga/1980/58/s2", 0.95),
+        ("uk/ukpga/1980/58/s3", 0.90),
+        ("uk/ukpga/1980/58/sch3/para8", 0.85),
+        *[(f"uk/ukpga/1980/58/s{50 + i}", 0.70 - i * 0.01) for i in range(6)],
+        ("uk/ukpga/1980/58/s11B", 0.20),
+        ("uk/ukpga/1980/58/s27A", 0.10),
+    ]
+
+    sel = select_ranked_windows(all_windows, ranked, query, budget_tokens=1500, max_windows=8)
+    coords = [w.coordinate for w in sel.windows]
+    assert "uk/ukpga/1980/58/s2" in coords
+    assert "uk/ukpga/1980/58/sch3/para8" not in coords
+    assert "uk/ukpga/1980/58/s11B/2" not in coords
+    assert "uk/ukpga/1980/58/s27A/5" not in coords
+
+    sel_conseq = select_ranked_windows(
+        all_windows,
+        ranked,
+        "What consequential amendments are in Schedule 3?",
+        budget_tokens=1500,
+        max_windows=8,
+    )
+    assert any(w.coordinate == "uk/ukpga/1980/58/sch3/para8" for w in sel_conseq.windows)
+
+
+def test_select_ranked_windows_pairs_scope_subsection_and_broad_qualifiers() -> None:
+    query = "How long do I have to sue in tort?"
+    w_s2 = _heading_window(
+        "uk/ukpga/1980/58/s2",
+        "Limitation Act 1980, section 2 (Time limit for actions founded on tort)",
+        "An action founded on tort shall not be brought after six years.",
+        num=1,
+    )
+    w_s3 = _heading_window(
+        "uk/ukpga/1980/58/s3/1",
+        "Limitation Act 1980, section 3(1) (Successive conversions)",
+        "(1) Six years from original conversion.",
+        num=2,
+    )
+    w_s4a = _heading_window(
+        "uk/ukpga/1980/58/s4A",
+        "Limitation Act 1980, section 4A (Time limit for actions for defamation)",
+        "The time limit under section 2 of this Act shall not apply; one year.",
+        num=3,
+    )
+    # Blanket override with scope-only (1) -> (3) referencing subsection (4)
+    w_s11_1 = _heading_window(
+        "uk/ukpga/1980/58/s11/1",
+        "Limitation Act 1980, section 11(1) (Special time limit for personal injuries)",
+        "(1) This section applies to any action for damages for negligence or nuisance.",
+        num=4,
+    )
+    w_s11_2 = _heading_window(
+        "uk/ukpga/1980/58/s11/2",
+        "Limitation Act 1980, section 11(2) (Special time limit for personal injuries)",
+        "(2) None of the time limits given in the preceding provisions of this Act shall apply.",
+        num=5,
+    )
+    w_s11_3 = _heading_window(
+        "uk/ukpga/1980/58/s11/3",
+        "Limitation Act 1980, section 11(3) (Special time limit for personal injuries)",
+        "(3) An action shall not be brought after the period applicable in subsection (4) below.",
+        num=6,
+    )
+    w_s11_4 = _heading_window(
+        "uk/ukpga/1980/58/s11/4",
+        "Limitation Act 1980, section 11(4) (Special time limit for personal injuries)",
+        "(4) The period applicable is three years from accrual or date of knowledge.",
+        num=7,
+    )
+    # Direct override with scope-only (1) and a definition (10) containing "long"
+    w_s14a_1 = _heading_window(
+        "uk/ukpga/1980/58/s14A/1",
+        "Limitation Act 1980, section 14A(1) (Special time limit for negligence actions)",
+        "(1) This section applies to any action for damages for negligence.",
+        num=8,
+    )
+    w_s14a_2 = _heading_window(
+        "uk/ukpga/1980/58/s14A/2",
+        "Limitation Act 1980, section 14A(2) (Special time limit for negligence actions)",
+        "(2) Section 2 of this Act shall not apply to an action to which this section applies.",
+        num=9,
+    )
+    w_s14a_4 = _heading_window(
+        "uk/ukpga/1980/58/s14A/4",
+        "Limitation Act 1980, section 14A(4) (Special time limit for negligence actions)",
+        "(4) That period is six years from accrual or three years from starting date.",
+        num=10,
+    )
+    w_s14a_10 = _heading_window(
+        "uk/ukpga/1980/58/s14A/10",
+        "Limitation Act 1980, section 14A(10) (Special time limit for negligence actions)",
+        "(10) Knowledge includes facts ascertainable so long as reasonable.",
+        num=11,
+    )
+    # Direct operative subsection without relative ref (s11A/1 + s11A/3)
+    w_s11a_1 = _heading_window(
+        "uk/ukpga/1980/58/s11A/1",
+        "Limitation Act 1980, section 11A(1) (Defective products)",
+        "(1) This section shall apply to an action under the Consumer Protection Act 1987.",
+        num=12,
+    )
+    w_s11a_3 = _heading_window(
+        "uk/ukpga/1980/58/s11A/3",
+        "Limitation Act 1980, section 11A(3) (Defective products)",
+        "(3) An action shall not be brought after the expiration of ten years.",
+        num=13,
+    )
+    w_s14b = _heading_window(
+        "uk/ukpga/1980/58/s14B/1",
+        "Limitation Act 1980, section 14B(1) (Overriding time limit for negligence)",
+        "(1) Fifteen years overriding longstop from act or omission.",
+        num=14,
+    )
+    w_s28 = _heading_window(
+        "uk/ukpga/1980/58/s28/1",
+        "Limitation Act 1980, section 28(1) (Extension of limitation period in case of disability)",
+        "(1) Six years from when person ceased to be under a disability.",
+        num=15,
+    )
+    w_s32 = _heading_window(
+        "uk/ukpga/1980/58/s32/1",
+        "Limitation Act 1980, section 32(1) (Postponement of limitation period in case of fraud)",
+        "(1) Period shall not begin to run until fraud, concealment or mistake discovered.",
+        num=16,
+    )
+    w_s41 = _heading_window(
+        "uk/ukpga/1980/58/s41/4",
+        "Limitation Act 1980, section 41(4) (Short title, commencement and extent)",
+        "(4) Otherwise this Act does not extend to Scotland or to Northern Ireland.",
+        num=17,
+    )
+    fillers = [
+        _heading_window(
+            f"uk/ukpga/1980/58/s{20 + i}/1",
+            f"Limitation Act 1980, section {20 + i}(1) (Other action)",
+            f"Other limitation rule {i}.",
+            num=20 + i,
+        )
+        for i in range(4)
+    ]
+    all_windows = [
+        w_s2,
+        w_s3,
+        w_s4a,
+        w_s11_1,
+        w_s11_2,
+        w_s11_3,
+        w_s11_4,
+        w_s11a_1,
+        w_s11a_3,
+        w_s14a_1,
+        w_s14a_2,
+        w_s14a_4,
+        w_s14a_10,
+        w_s14b,
+        w_s28,
+        w_s32,
+        w_s41,
+        *fillers,
+    ]
+    ranked = [
+        ("uk/ukpga/1980/58/s2", 0.99),
+        ("uk/ukpga/1980/58/s3", 0.95),
+        ("uk/ukpga/1980/58/s4A", 0.90),
+        ("uk/ukpga/1980/58/s11A", 0.85),
+        *[(f"uk/ukpga/1980/58/s{20 + i}", 0.70 - i * 0.01) for i in range(4)],
+        ("uk/ukpga/1980/58/s11", 0.40),
+        ("uk/ukpga/1980/58/s14A", 0.35),
+        ("uk/ukpga/1980/58/s14B", 0.30),
+        ("uk/ukpga/1980/58/s28", 0.25),
+        ("uk/ukpga/1980/58/s32", 0.20),
+        ("uk/ukpga/1980/58/s41", 0.10),
+    ]
+
+    sel_12 = select_ranked_windows(all_windows, ranked, query, budget_tokens=4000, max_windows=12)
+    coords_12 = {w.coordinate for w in sel_12.windows}
+    assert {
+        "uk/ukpga/1980/58/s2",
+        "uk/ukpga/1980/58/s4A",
+        "uk/ukpga/1980/58/s11/1",
+        "uk/ukpga/1980/58/s11/4",
+        "uk/ukpga/1980/58/s14A/1",
+        "uk/ukpga/1980/58/s14A/4",
+        "uk/ukpga/1980/58/s14B/1",
+        "uk/ukpga/1980/58/s28/1",
+        "uk/ukpga/1980/58/s32/1",
+        "uk/ukpga/1980/58/s41/4",
+    } <= coords_12
+    assert "uk/ukpga/1980/58/s14A/10" not in coords_12
+
+    # At max_windows=8, implicit extent and broad qualifiers stay off.
+    sel_8 = select_ranked_windows(all_windows, ranked, query, budget_tokens=1500, max_windows=8)
+    coords_8 = {w.coordinate for w in sel_8.windows}
+    assert "uk/ukpga/1980/58/s41/4" not in coords_8
+    assert "uk/ukpga/1980/58/s32/1" not in coords_8
+
+
+@pytest.mark.data
+def test_real_corpus_tort_broad_multi_provision_selection(real_data_root: Path) -> None:
+    from chapterverse.audit.policy import build_policy  # noqa: PLC0415
+    from chapterverse.pipeline import AskRequest, PipelineConfig  # noqa: PLC0415
+    from chapterverse.providers.presets import JUDGE_PRESET_NAME  # noqa: PLC0415
+
+    repo_root = Path(__file__).resolve().parent.parent
+    store_dir = repo_root / "artefacts" / "store"
+    dense_dir = repo_root / "artefacts" / "dense" / "index"
+    models_dir = repo_root / "artefacts" / "models"
+    if not (store_dir.is_dir() and dense_dir.is_dir() and models_dir.is_dir()):
+        pytest.skip("requires built artefacts/store, artefacts/dense/index, and artefacts/models")
+
+    router = Router.from_path(real_data_root / "index", concepts=real_data_root / "concepts")
+    concepts = _get_concepts(router)
+    ranges = InstrumentRanges()
+    ranges.start_background_build(concepts)
+    assert ranges.wait(timeout=30)
+    store = open_store(store_dir)
+    dense_store = BinaryInt8Store.open(dense_dir, corpus_id=store.corpus_id)
+    embedder = load_model("bge-small-en-v1.5", str(models_dir))
+    dense = DenseRetriever(embedder, dense_store, concepts)
+
+    pipeline = Pipeline(
+        router=router,
+        store=store,
+        rotation=FakeRotation(names=()),
+        policy=build_policy(JUDGE_PRESET_NAME),
+        config=PipelineConfig(premise_budget_tokens=4000, max_prompt_windows=12),
+        dense=dense,
+        bound_ranker=ranges,
+    )
+    events: list[Any] = []
+    pipeline.run(
+        AskRequest(
+            query="How long do I have to sue in tort? (s.2 Limitation Act 1980)",
+            selected_coordinate="uk/ukpga/1980/58/s2",
+        ),
+        events.append,
+    )
+
+    route = next(e for e in events if isinstance(e, RouteEvent))
+    sources = next(e for e in events if isinstance(e, SourcesEvent))
+    assert route.coordinates == ("uk/ukpga/1980/58",)
+    coords = {w.coordinate for w in sources.windows}
+    assert {
+        "uk/ukpga/1980/58/s2",
+        "uk/ukpga/1980/58/s4A",
+        "uk/ukpga/1980/58/s11/1",
+        "uk/ukpga/1980/58/s11/4",
+        "uk/ukpga/1980/58/s14A/1",
+        "uk/ukpga/1980/58/s14A/4",
+        "uk/ukpga/1980/58/s14B/1",
+        "uk/ukpga/1980/58/s28/1",
+        "uk/ukpga/1980/58/s32/1",
+        "uk/ukpga/1980/58/s41/4",
+    } <= coords
+    assert not any("/sch3/" in c for c in coords)
+
+
+def test_order_section_windows_prefers_operative_sub1_when_heading_covers_terms() -> None:
+    from chapterverse.extractive import query_terms  # noqa: PLC0415
+    from chapterverse.pipeline import _order_section_windows  # noqa: PLC0415
+
+    w_sub1 = _heading_window(
+        "uk/uksi/1998/1833/reg13A/1",
+        "The Working Time Regulations 1998, regulation 13A(1) (Additional annual leave)",
+        (
+            "(1) Subject to regulation 26A and paragraphs (3) and (5), a worker is entitled "
+            "in each leave year to a period of additional leave determined in accordance "
+            "with paragraph (2)."
+        ),
+        num=1,
+    )
+    w_sub2 = _heading_window(
+        "uk/uksi/1998/1833/reg13A/2",
+        "The Working Time Regulations 1998, regulation 13A(2) (Additional annual leave)",
+        "(2) The period of additional leave is 1.6 weeks.",
+        num=2,
+    )
+    w_sub7a = _heading_window(
+        "uk/uksi/1998/1833/reg13A/7A",
+        "The Working Time Regulations 1998, regulation 13A(7A) (Additional annual leave)",
+        (
+            "(7A) Where, as a result of taking a period of statutory leave in any leave year, "
+            "a worker is unable to take some or all of the annual leave to which the worker "
+            "is entitled in that leave year under this regulation, the worker is entitled "
+            "to carry forward such untaken leave into the following leave year."
+        ),
+        num=3,
+    )
+    sec_windows = [(0, w_sub1), (1, w_sub2), (2, w_sub7a)]
+
+    general_q = (
+        "Under the Working Time Regulations 1998, how much annual leave is a worker entitled to?"
+    )
+    ordered_general = _order_section_windows(
+        sec_windows, query_terms(general_q), sec_coord="uk/uksi/1998/1833/reg13A"
+    )
+    assert [w.coordinate for _, w, _ in ordered_general[:2]] == [
+        "uk/uksi/1998/1833/reg13A/1",
+        "uk/uksi/1998/1833/reg13A/2",
+    ]
+
+    carry_q = "Can a worker carry forward untaken leave under regulation 13A?"
+    ordered_carry = _order_section_windows(
+        sec_windows, query_terms(carry_q), sec_coord="uk/uksi/1998/1833/reg13A"
+    )
+    assert ordered_carry[0][1].coordinate == "uk/uksi/1998/1833/reg13A/7A"
+
+
+def test_select_ranked_windows_skips_extension_qualifier_on_non_limitation_query() -> None:
+    w_reg13_1 = _heading_window(
+        "uk/uksi/1998/1833/reg13/1",
+        "The Working Time Regulations 1998, regulation 13(1) (Entitlement to annual leave)",
+        "(1) Subject to paragraph (5), a worker is entitled to four weeks' annual leave.",
+        num=1,
+    )
+    w_reg13_5 = _heading_window(
+        "uk/uksi/1998/1833/reg13/5",
+        "The Working Time Regulations 1998, regulation 13(5) (Entitlement to annual leave)",
+        "(5) Proportion of leave in first leave year.",
+        num=2,
+    )
+    w_reg15d_1 = _heading_window(
+        "uk/uksi/1998/1833/reg15D/1",
+        "The Working Time Regulations 1998, regulation 15D(1) (Irregular hours workers)",
+        "(1) Leave under regulation 15B may be taken in instalments.",
+        num=3,
+    )
+    w_reg13a_1 = _heading_window(
+        "uk/uksi/1998/1833/reg13A/1",
+        "The Working Time Regulations 1998, regulation 13A(1) (Additional annual leave)",
+        (
+            "(1) Subject to paragraph (3), a worker is entitled to additional leave "
+            "under paragraph (2)."
+        ),
+        num=4,
+    )
+    w_reg13a_2 = _heading_window(
+        "uk/uksi/1998/1833/reg13A/2",
+        "The Working Time Regulations 1998, regulation 13A(2) (Additional annual leave)",
+        "(2) The period of additional leave is 1.6 weeks.",
+        num=5,
+    )
+    w_reg13a_7a = _heading_window(
+        "uk/uksi/1998/1833/reg13A/7A",
+        "The Working Time Regulations 1998, regulation 13A(7A) (Additional annual leave)",
+        "(7A) Worker entitled to carry forward untaken annual leave into following leave year.",
+        num=6,
+    )
+    fillers = [
+        _heading_window(
+            f"uk/uksi/1998/1833/reg{20 + i}/1",
+            f"The Working Time Regulations 1998, regulation {20 + i}(1) (Other leave rule)",
+            f"Other working time rule {i}.",
+            num=10 + i,
+        )
+        for i in range(6)
+    ]
+    w_reg30b = _heading_window(
+        "uk/uksi/1998/1833/reg30B/2",
+        (
+            "The Working Time Regulations 1998, regulation 30B(2) "
+            "(Extension of time limits to facilitate conciliation "
+            "before institution of proceedings)"
+        ),
+        "(2) In working out when the time limit expires the conciliation period is not counted.",
+        num=20,
+    )
+    all_windows = [
+        w_reg13_1,
+        w_reg13_5,
+        w_reg15d_1,
+        w_reg13a_1,
+        w_reg13a_2,
+        w_reg13a_7a,
+        *fillers,
+        w_reg30b,
+    ]
+    ranked = [
+        ("uk/uksi/1998/1833/reg13", 0.99),
+        ("uk/uksi/1998/1833/reg15D", 0.95),
+        ("uk/uksi/1998/1833/reg13A", 0.90),
+        *[(f"uk/uksi/1998/1833/reg{20 + i}", 0.70 - i * 0.01) for i in range(6)],
+        ("uk/uksi/1998/1833/reg30B", 0.10),
+    ]
+    query = (
+        "Under the Working Time Regulations 1998, how much annual leave is a worker entitled to?"
+    )
+    sel = select_ranked_windows(all_windows, ranked, query, budget_tokens=4000, max_windows=12)
+    coords = {w.coordinate for w in sel.windows}
+    assert "uk/uksi/1998/1833/reg13A/1" in coords
+    assert "uk/uksi/1998/1833/reg13A/2" in coords
+    assert "uk/uksi/1998/1833/reg30B/2" not in coords

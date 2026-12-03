@@ -67,7 +67,9 @@ from legal_rag_verifier.verifier import SentenceVerdict
 from chapterverse.audit.narration import is_narration
 from chapterverse.audit.prompt import (
     CHARS_PER_TOKEN,
+    DEONTIC_STEER_NOTE,
     ELLIPSIS,
+    FIGURE_STEER_NOTE,
     INJECT_TEMPLATE,
     QUALIFIER_STEER_NOTE,
     STEER_NOTE,
@@ -199,11 +201,14 @@ class _State:
     answer_chars: int = 0
     noted: bool = False
     qualifier_noted: bool = False
+    deontic_noted: bool = False
+    figure_noted: bool = False
     injected: set[int] = field(default_factory=set)
     last_reasons: tuple[str, ...] = ()
     refused: bool = False
     last_rejected: SentenceVerdict | None = None
     abstain_on_retry: bool = False
+    committed: set[str] = field(default_factory=set)
 
     def commit(self, text: str) -> None:
         sep = " " if self.context and not self.context[-1].isspace() else ""
@@ -276,6 +281,10 @@ class ChatContinuationGenerator:
                 break
             result = self._request(state)
             sentences, _ = split_block(result.text, final=result.finish_reason == "stop")
+            if state.committed:
+                sentences = [
+                    s for s in sentences if split_refs(s)[0].strip() not in state.committed
+                ]
             yield from self._audit_sentences(verifier, state, sentences, limit)
             if self.stop_reason is None:
                 refusal = self._after_block(state, result, sentences, state.last_rejected)
@@ -317,6 +326,7 @@ class ChatContinuationGenerator:
                 state.last_rejected = verdict
                 break
             state.commit(raw)
+            state.committed.add(verdict.text.strip())
             state.answer_chars += len(verdict.text) + 1
             yield self._emitted(state, raw, verdict)
             if state.answer_chars / CHARS_PER_TOKEN >= limit:
@@ -485,6 +495,14 @@ class ChatContinuationGenerator:
         if "QUALIFIER_DROPPED" in reasons and not state.qualifier_noted:
             state.qualifier_noted = True
             state.context += QUALIFIER_STEER_NOTE
+            steered = True
+        if "DEONTIC_SHIFT" in reasons and not state.deontic_noted:
+            state.deontic_noted = True
+            state.context += DEONTIC_STEER_NOTE
+            steered = True
+        if "FIGURE_MISALIGNED" in reasons and not state.figure_noted:
+            state.figure_noted = True
+            state.context += FIGURE_STEER_NOTE
             steered = True
         if steered:
             return

@@ -314,6 +314,8 @@ start_stack() {
     warn "engine.env still holds template values; not starting the engine"
     return 0
   fi
+  bash "$APP_DIR/deploy/deploy.sh" check-env --env-dir "$ENV_DIR" \
+    || die "engine.env is incomplete; fix $ENV_DIR/engine.env and rerun"
   log "docker compose up (builds the arm64 image on this host)"
   sudo -u "$DEPLOY_USER" -H env CV_ENV_DIR="$ENV_DIR" \
     docker compose -f "$APP_DIR/deploy/compose.yml" up -d --build --remove-orphans

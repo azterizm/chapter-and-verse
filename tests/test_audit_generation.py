@@ -33,7 +33,12 @@ from chapterverse.audit.modal_path import (
     _can_ban,
 )
 from chapterverse.audit.policy import ABSTAIN_TEXT, build_policy
-from chapterverse.audit.prompt import QUALIFIER_STEER_NOTE, STEER_NOTE
+from chapterverse.audit.prompt import (
+    DEONTIC_STEER_NOTE,
+    FIGURE_STEER_NOTE,
+    QUALIFIER_STEER_NOTE,
+    STEER_NOTE,
+)
 from chapterverse.contracts import (
     AllProvidersUnavailable,
     ChatRequest,
@@ -411,6 +416,65 @@ def test_qualifier_dropped_injects_source_and_qualifier_steer_note_once(
     expected_prefill = inject(windows, 2) + QUALIFIER_STEER_NOTE
     assert rotation.requests[1].prefill == expected_prefill
     # Second rollback does not duplicate QUALIFIER_STEER_NOTE; it resamples via seed_offset
+    assert rotation.requests[2].prefill == expected_prefill
+    assert [r.seed for r in rotation.requests] == [0, 0, 1]
+
+
+def test_deontic_shift_injects_deontic_steer_note_once(
+    run_chat: Callable[..., Run], windows: tuple[Window, ...]
+) -> None:
+    flipped = "The compensatory award must be limited under subsection (1ZA) [P1]."
+    judge = FakeJudgeChat(rules=[("must", "supported", "shall not exceed"), *RULES])
+    out, rotation, _judge, gen = run_chat(
+        [(flipped, "stop"), (flipped, "stop"), (GOOD1, "stop")],
+        judge=judge,
+    )
+    assert out == [supported(0, TEXT1, ("P2",), rollbacks=2)]
+    assert gen.stop_reason == "stop"
+    expected_prefill = inject(windows, 1, 2) + DEONTIC_STEER_NOTE
+    assert rotation.requests[1].prefill == expected_prefill
+    assert rotation.requests[2].prefill == expected_prefill
+    assert [r.seed for r in rotation.requests] == [0, 0, 1]
+
+
+def test_figure_misaligned_injects_figure_steer_note_once(policy: Policy) -> None:
+    from legal_rag_verifier.premise import Passage, Premise  # noqa: PLC0415
+
+    limb_a = "Additional leave for earlier period is 0.8 weeks."
+    limb_b = "Additional leave for later period is 1.6 weeks."
+    text = "(a) earlier period, 0.8 weeks; (b) later period, 1.6 weeks."
+    coord = "uk/uksi/1998/1833/reg13A/2"
+    prem = Premise((Passage(text=text, coordinate=coord, limbs=(limb_a, limb_b)),))
+    wins = (
+        Window(
+            "P1",
+            coord,
+            "Working Time Regulations 1998, regulation 13A(2)",
+            text,
+            TemporalStatus.IN_FORCE,
+            "2026-04-06",
+            "https://www.legislation.gov.uk/uksi/1998/1833/regulation/13A/2",
+        ),
+    )
+    misaligned = "Additional leave for earlier period is 1.6 weeks [P1]."
+    aligned_good = "Additional leave for later period is 1.6 weeks [P1]."
+    rotation = FakeRotation([(misaligned, "stop"), (misaligned, "stop"), (aligned_good, "stop")])
+    judge = FakeJudgeChat(rules=[("1.6 weeks", "supported", "1.6 weeks")])
+    gen = ChatContinuationGenerator(
+        rotation,
+        judge,
+        policy,
+        query="How much additional leave?",
+        premise=prem,
+        windows=wins,
+    )
+    out = list(gen)
+    assert out == [
+        supported(0, "Additional leave for later period is 1.6 weeks.", ("P1",), rollbacks=2)
+    ]
+    assert gen.stop_reason == "stop"
+    expected_prefill = inject(wins, 1) + FIGURE_STEER_NOTE
+    assert rotation.requests[1].prefill == expected_prefill
     assert rotation.requests[2].prefill == expected_prefill
     assert [r.seed for r in rotation.requests] == [0, 0, 1]
 
@@ -932,3 +996,21 @@ def test_chat_continuation_abstention_at_deadline_keeps_abstained(
     out = list(gen)
     assert out == [SentenceOut(0, ABSTAIN_TEXT, "refused", (), ("ABSTAINED",), 0)]
     assert gen.stop_reason == "abstained"
+
+
+def test_chat_continuation_skips_echoed_committed_sentences_across_blocks(
+    run_chat: Callable[..., Run],
+) -> None:
+    out, _, judge, gen = run_chat([(f"{GOOD1} Partial", "length"), (f"{GOOD1} {GOOD2}", "stop")])
+    assert out == [supported(0, TEXT1, ("P2",)), supported(1, TEXT2, ("P3",))]
+    assert judge.sentences == [TEXT1, TEXT2]
+    assert gen.stop_reason == "stop"
+
+
+def test_chat_continuation_echo_only_stop_block_ends_cleanly(
+    run_chat: Callable[..., Run],
+) -> None:
+    out, _, judge, gen = run_chat([(f"{GOOD1} Partial", "length"), (GOOD1, "stop")])
+    assert out == [supported(0, TEXT1, ("P2",))]
+    assert judge.sentences == [TEXT1]
+    assert gen.stop_reason == "stop"

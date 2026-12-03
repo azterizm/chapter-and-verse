@@ -7,6 +7,7 @@ API keys are never held here. Settings carry the *names* of the variables that h
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Final
 
 __all__ = [
+    "DEFAULT_ANSWER_BUDGET_S",
     "DEFAULT_GROQ_REQUESTS_PER_DAY",
     "DEFAULT_GROQ_REQUESTS_PER_MINUTE",
     "DEFAULT_GROQ_TOKENS_PER_DAY",
@@ -27,6 +29,7 @@ __all__ = [
     "read_secret",
 ]
 
+DEFAULT_ANSWER_BUDGET_S: Final = 25.0
 DEFAULT_MAX_QUERY_BYTES: Final = 4096
 DEFAULT_STORE_DIR: Final = Path("artefacts/store")
 DEFAULT_GROQ_TOKENS_PER_MINUTE: Final = 8_000
@@ -75,6 +78,19 @@ def _positive_int(env: Mapping[str, str], name: str, default: int) -> int:
     return value
 
 
+def _positive_float(env: Mapping[str, str], name: str, default: float) -> float:
+    text = _optional(env, name)
+    if text is None:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        raise ConfigError(f"{name} is not a number") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{name} must be positive")
+    return value
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Settings:
     """Engine settings. Build with :meth:`from_env`; construct directly in tests."""
@@ -111,6 +127,8 @@ class Settings:
     """``PREMISE_BUDGET_TOKENS``: estimated token budget for rendered prompt passages."""
     max_prompt_windows: int = DEFAULT_MAX_PROMPT_WINDOWS
     """``MAX_PROMPT_WINDOWS``: maximum number of passage windows sent to generation."""
+    answer_budget_s: float = DEFAULT_ANSWER_BUDGET_S
+    """``ANSWER_BUDGET_S``: wall-clock deadline in seconds for generating one answer."""
     vercel_model: str | None = None
     """``VERCEL_MODEL``: optional model id override for Vercel AI Gateway."""
     gemini_model: str | None = None
@@ -143,6 +161,7 @@ class Settings:
             "groq_requests_per_day": self.groq_requests_per_day,
             "premise_budget_tokens": self.premise_budget_tokens,
             "max_prompt_windows": self.max_prompt_windows,
+            "answer_budget_s": self.answer_budget_s,
             "vercel_model": self.vercel_model,
             "gemini_model": self.gemini_model,
             "vercel_thinking_off_effort": self.vercel_thinking_off_effort,
@@ -205,6 +224,7 @@ class Settings:
                 env, "PREMISE_BUDGET_TOKENS", DEFAULT_PREMISE_BUDGET_TOKENS
             ),
             max_prompt_windows=_positive_int(env, "MAX_PROMPT_WINDOWS", DEFAULT_MAX_PROMPT_WINDOWS),
+            answer_budget_s=_positive_float(env, "ANSWER_BUDGET_S", DEFAULT_ANSWER_BUDGET_S),
             vercel_model=_optional(env, "VERCEL_MODEL"),
             gemini_model=_optional(env, "GEMINI_MODEL"),
             vercel_thinking_off_effort=_optional(env, "VERCEL_THINKING_OFF_EFFORT"),

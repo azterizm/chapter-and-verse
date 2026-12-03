@@ -764,6 +764,7 @@ def test_build_runtime_wires_layer1_groq_limits_and_pipeline_config(
         "GROQ_REQUESTS_PER_DAY": "2500",
         "PREMISE_BUDGET_TOKENS": "4000",
         "MAX_PROMPT_WINDOWS": "12",
+        "ANSWER_BUDGET_S": "45",
         "DAILY_ASK_CAP": "0",
     }
     rt = build_runtime(env)
@@ -778,9 +779,18 @@ def test_build_runtime_wires_layer1_groq_limits_and_pipeline_config(
         )
         assert rt.pipeline.config.premise_budget_tokens == 4000
         assert rt.pipeline.config.max_prompt_windows == 12
+        assert rt.pipeline.config.generation.answer_budget_s == 45.0
         assert rt.pipeline.config.auto_select is True
     finally:
         rt.shutdown()
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "inf", "nan"])
+def test_settings_rejects_invalid_answer_budget_s(bad: str) -> None:
+    with pytest.raises(ConfigError):
+        Settings.from_env({"LEGAL_DATA_ROOT": "/data", "ANSWER_BUDGET_S": bad})
+
+    assert Settings.from_env({"LEGAL_DATA_ROOT": "/data"}).answer_budget_s == 25.0
 
     from chapterverse.providers import RotationConfig  # noqa: PLC0415
 

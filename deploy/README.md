@@ -4,10 +4,22 @@ Runbook for the first public deployment: one engine on Oracle A1 behind Cloudfla
 
 The Hugging Face Space standby, Worker failover and Terraform come in Slice 4.
 
+## Quick commands
+
+`deploy/deploy.sh` wraps the repetitive host and edge checks and fails before starting if required configuration, secrets, or directories are missing (secrets stay outside the repo, never sourced or printed):
+
+```bash
+deploy/deploy.sh check-env --env-dir /etc/chapter-and-verse
+deploy/deploy.sh engine --env-dir /etc/chapter-and-verse
+sudo REPO_URL=https://github.com/OWNER/chapter-and-verse.git deploy/deploy.sh oracle
+VITE_TURNSTILE_SITE_KEY=... deploy/deploy.sh web
+```
+
 ## Files
 
 | Path | Purpose |
 |---|---|
+| `deploy.sh` | Fail-fast wrapper for `check-env`, `engine` (`compose.yml`), `oracle` (`setup.sh`), and `web` (frontend build + Worker deploy) |
 | `Dockerfile` | Engine image, `linux/arm64` and `linux/amd64`. Build context is the repo root |
 | `Dockerfile.dockerignore` | Allow-list for that context. BuildKit reads it in preference to a root `.dockerignore` |
 | `entrypoint.sh` | Fast restart: copies to tmpfs and verifies in one pass (--copy-to); then `uvicorn` with one worker |
@@ -28,7 +40,7 @@ No secret is in this repository, in cloud-init user-data or in the image.
 |---|---|---|
 | Cloudflare Tunnel token | `/etc/cloudflared/tunnel-token` on the VM, mode 0600 root | systemd `cloudflared-cv`, passed in as a credential |
 | `DATABASE_URL` | `/etc/chapter-and-verse/engine.env`, mode 0640 root:deploy | engine container |
-| `GROQ_API_KEY`, `CLOUDFLARE_AI_WORKER_TOKEN`, `MODAL_API_KEY` | same `engine.env` | engine container |
+| `GROQ_API_KEY`, `CLOUDFLARE_AI_WORKER_TOKEN`, `AI_GATEWAY_API_KEY`, `GEMINI_API_KEY`, `MODAL_API_KEY`, `CAP_SALT` | same `engine.env` | engine container |
 | Turnstile secret key | Worker secret `TURNSTILE_SECRET` | Worker |
 | Session signing key | Worker secret `SESSION_SIGNING_KEY` | Worker |
 | Access service token (Client ID and Client Secret) | Worker secrets `ACCESS_CLIENT_ID`, `ACCESS_CLIENT_SECRET`. Shown once by Cloudflare when created | Worker, sent on every origin request |
@@ -167,9 +179,11 @@ Membership of the `docker` group is root-equivalent on the host. The `deploy` us
 
 Oracle reclaims an Always Free A1 instance as idle when, over 7 days, all three of these hold: 95th percentile CPU under 20%, network under 20%, memory under 20%. The instance stays safe if any one of them is above 20%. Memory is the one this deployment keeps up: the decompressed text store (about 3.97 GB) is held in heap memory, and the router index (0.38 GB), concepts index (0.57 GB), dense index (0.55 GB) and query model (0.13 GB) are held in host tmpfs (/ram, bind-mounted from /var/lib/chapter-and-verse-ram). The copy now persists until host reboot or dataset change; the 4 GB counts against host RAM as before. Expected resident memory is about 5.8 GB (about 24% of 24 GB), which keeps usage above the 20% reclamation threshold. On the VM, read memory with `free -m` (the used column) or check the OCI Monitoring MemoryUtilization metric. Check it after the first week to verify the 7-day 95th percentile stays above 20%.
 
-## 5. Worker (Command)
+## 5. Worker and site (Command)
 
-From `deploy/worker/`:
+`deploy/worker/wrangler.toml` already configures `routes` and serves the static site (`[assets]` pointing at `../../web/dist`) alongside `/api/*` (`workers_dev = false`, so the Worker has no `*.workers.dev` URL).
+
+From `deploy/worker/` (one-time secret setup):
 
 ```
 npm ci
@@ -178,10 +192,13 @@ npx wrangler secret put TURNSTILE_SECRET
 openssl rand -base64 48 | npx wrangler secret put SESSION_SIGNING_KEY
 npx wrangler secret put ACCESS_CLIENT_ID        # Client ID from step 1.4
 npx wrangler secret put ACCESS_CLIENT_SECRET    # Client Secret from step 1.4
-npx wrangler deploy
 ```
 
-Uncomment `routes` in `wrangler.toml` first. `workers_dev = false`, so the Worker has no `*.workers.dev` URL.
+Then build `web/dist`, copy `deploy/pages/_headers`, typecheck/test the Worker, and deploy both site and API together in one command from the repository root:
+
+```
+VITE_TURNSTILE_SITE_KEY=0x4AAAAAAGJBUNjQv7_0zIKi deploy/deploy.sh web
+```
 
 What the Worker does on each `/api/*` request, in order:
 
@@ -219,13 +236,14 @@ npx vitest run
 npx wrangler deploy --dry-run --outdir dist
 ```
 
-## 6. Pages (Command)
+## 6. Frontend CSP headers (handled by `deploy.sh web`)
 
-Copy `deploy/pages/_headers` into the build output, then deploy:
+`deploy/deploy.sh web` builds `web/dist`, copies `deploy/pages/_headers` to `web/dist/_headers`, runs the Worker checks, and deploys via `wrangler deploy`. Manual equivalent:
 
 ```
+npm --prefix web run build
 cp deploy/pages/_headers web/dist/_headers
-npx wrangler pages deploy web/dist --project-name chapter-and-verse
+npm --prefix deploy/worker run deploy
 ```
 
 The CSP allows scripts from `'self'` and `https://challenges.cloudflare.com` only, with no inline or eval scripts. Frames are allowed from Turnstile only, and `connect-src 'self'` covers the API on the same origin. Inline styles are allowed, because the Turnstile widget and React set style attributes. If the API is ever served from another host, add that origin to `connect-src`.

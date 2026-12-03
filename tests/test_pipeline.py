@@ -32,6 +32,7 @@ from chapterverse.contracts import (
     ProviderCall,
     ReceiptEvent,
     RefusalEvent,
+    RouteEvent,
     SentenceEvent,
     SentenceOut,
     SourcesEvent,
@@ -1207,3 +1208,326 @@ def test_selected_coordinate_real_corpus_consumer_rights_and_education(
     assert ed_out.fact is not None
     assert ed_out.fact.coordinates == ("uk/ukpga/1996/56/s1",)
     assert of(ed_events, RefusalEvent) == []
+
+
+def test_citationless_clarify_choice_broadens_to_instrument_and_cites_six_areas(
+    fixture_router: Router,
+) -> None:
+    from unittest.mock import MagicMock  # noqa: PLC0415
+
+    from chapterverse.bound_rank import InstrumentRanges  # noqa: PLC0415
+
+    inst_coord = "uk/ukpga/1980/58"
+    inst_row: dict[str, Any] = {
+        "record_type": "instrument",
+        "coordinate": inst_coord,
+        "title": "Limitation Act 1980",
+        "version_date": VERSION_DATE,
+        "source_url": "https://www.legislation.gov.uk/ukpga/1980/58",
+        "repealed": False,
+        "structure": "full_text",
+        "provision_count": 14,
+    }
+
+    def _prov(
+        coord: str,
+        *,
+        title: str | None = None,
+        text: str = "",
+        parent: str = inst_coord,
+        order: int = 1,
+    ) -> dict[str, Any]:
+        return {
+            "record_type": "provision",
+            "coordinate": coord,
+            "parent": parent,
+            "title": title,
+            "text": text,
+            "source_url": f"https://www.legislation.gov.uk/{coord}",
+            "prospective": False,
+            "repealed": False,
+            "order": order,
+        }
+
+    rows: list[dict[str, Any]] = [
+        inst_row,
+        _prov(
+            "uk/ukpga/1980/58/s2",
+            title="Time limit for actions founded on tort.",
+            text="An action founded on tort shall not be brought after six years.",
+            order=1,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s4A",
+            title="Time limit for actions for defamation or malicious falsehood.",
+            text=(
+                "The time limit under section 2 of this Act shall not apply; one year from accrual."
+            ),
+            order=2,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s11",
+            title="Special time limit for actions in respect of personal injuries.",
+            order=3,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s11/1",
+            parent="uk/ukpga/1980/58/s11",
+            text="(1) This section applies to any action for damages for negligence or nuisance.",
+            order=4,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s11/2",
+            parent="uk/ukpga/1980/58/s11",
+            text="(2) None of the time limits given in the preceding provisions shall apply.",
+            order=5,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s11/3",
+            parent="uk/ukpga/1980/58/s11",
+            text="(3) An action shall not be brought after the period in subsection (4) below.",
+            order=6,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s11/4",
+            parent="uk/ukpga/1980/58/s11",
+            text="(4) The period applicable is three years from accrual or date of knowledge.",
+            order=7,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s14A",
+            title="Special time limit for negligence actions.",
+            order=8,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s14A/1",
+            parent="uk/ukpga/1980/58/s14A",
+            text="(1) This section applies to any action for damages for negligence.",
+            order=9,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s14A/2",
+            parent="uk/ukpga/1980/58/s14A",
+            text=(
+                "(2) Section 2 of this Act shall not apply to an action to which this "
+                "section applies."
+            ),
+            order=10,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s14A/4",
+            parent="uk/ukpga/1980/58/s14A",
+            text="(4) That period is six years from accrual or three years from starting date.",
+            order=11,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s14B",
+            title="Overriding time limit for negligence actions.",
+            order=12,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s14B/1",
+            parent="uk/ukpga/1980/58/s14B",
+            text="(1) Fifteen years overriding longstop from act or omission.",
+            order=13,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s28",
+            title="Extension of limitation period in case of disability.",
+            order=14,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s28/1",
+            parent="uk/ukpga/1980/58/s28",
+            text="(1) Six years from when the person ceased to be under a disability.",
+            order=15,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s32",
+            title="Postponement of limitation period in case of fraud, concealment or mistake.",
+            order=16,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s32/1",
+            parent="uk/ukpga/1980/58/s32",
+            text=(
+                "(1) Period shall not begin to run until fraud, concealment or mistake discovered."
+            ),
+            order=17,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s41",
+            title="Short title, commencement and extent.",
+            order=18,
+        ),
+        _prov(
+            "uk/ukpga/1980/58/s41/4",
+            parent="uk/ukpga/1980/58/s41",
+            text="(4) Otherwise this Act does not extend to Scotland or to Northern Ireland.",
+            order=19,
+        ),
+        *[
+            _prov(
+                f"uk/ukpga/1980/58/s{50 + i}",
+                title=f"Filler rule {i}.",
+                text=f"Filler provision {i}.",
+                order=20 + i,
+            )
+            for i in range(6)
+        ],
+    ]
+
+    class _TortStore:
+        corpus_id = "tort-test"
+        snapshot = "2026-09-28"
+
+        def instrument(self, coordinate: str) -> dict[str, Any] | None:
+            return (
+                inst_row
+                if coordinate == inst_coord or coordinate.startswith(f"{inst_coord}/")
+                else None
+            )
+
+        def has_text(self, instrument_coordinate: str) -> bool:
+            return instrument_coordinate == inst_coord
+
+        def get(self, coordinate: str) -> list[dict[str, Any]]:
+            if coordinate == inst_coord:
+                return list(rows)
+            prefix = f"{coordinate}/"
+            return [
+                inst_row,
+                *(
+                    r
+                    for r in rows[1:]
+                    if r["coordinate"] == coordinate or r["coordinate"].startswith(prefix)
+                ),
+            ]
+
+    def _route(q: str, *, context: Any = None) -> RouteResult:
+        del context
+        if q == "How long do I have to sue in tort?":
+            return RouteResult(
+                status=RouteStatus.UNRESOLVED, next_action=NextAction.DISCOVER_THEN_BIND
+            )
+        if q in (
+            "s.2 Limitation Act 1980",
+            "How long do I have to sue in tort? (s.2 Limitation Act 1980)",
+        ):
+            return RouteResult(
+                status=RouteStatus.BOUNDED,
+                next_action=NextAction.RETRIEVE_BOUNDED,
+                coordinates=(Coordinate.parse("uk/ukpga/1980/58/s2"),),
+            )
+        if q == inst_coord:
+            return RouteResult(
+                status=RouteStatus.BOUNDED,
+                next_action=NextAction.RETRIEVE_BOUNDED,
+                coordinates=(Coordinate.parse(inst_coord),),
+            )
+        return fixture_router.route(q)
+
+    mock_router = MagicMock()
+    mock_router.route.side_effect = _route
+    mock_router.concepts = getattr(fixture_router, "concepts", None) or getattr(
+        fixture_router, "_concepts", None
+    )
+    mock_router._concepts = mock_router.concepts
+    mock_router.index = fixture_router.index
+
+    ranges = InstrumentRanges()
+    ranges._ranges = {inst_coord: (0, 1)}
+    ranges._ready.set()
+
+    answer_text = (
+        "The general time limit for tort is six years from accrual [P1]. "
+        "Defamation or malicious falsehood has a one-year time limit [P2]. "
+        "Personal injury claims have a three-year time limit [P3]. "
+        "Latent negligence has a six-year or three-year period from the starting date [P4]. "
+        "Non-personal-injury negligence has a 15-year overriding longstop [P5]. "
+        "The period can be extended for disability [P6]. "
+        "It is postponed in cases of fraud, concealment, or mistake [P7]. "
+        "The Act applies to England and Wales and does not extend to Scotland or "
+        "Northern Ireland [P8]."
+    )
+    rotation = FakeRotation(
+        [(answer_text, "stop")],
+        rules=[
+            ("six years from accrual", "supported", "founded on tort"),
+            ("one-year", "supported", "one year"),
+            ("starting date", "supported", "starting date"),
+            ("three-year", "supported", "three years"),
+            ("15-year", "supported", "Fifteen years"),
+            ("disability", "supported", "disability"),
+            ("fraud", "supported", "fraud"),
+            ("Scotland", "supported", "Scotland"),
+        ],
+    )
+    pipeline = Pipeline(
+        router=mock_router,
+        store=_TortStore(),
+        rotation=rotation,
+        policy=POLICY,
+        config=PipelineConfig(premise_budget_tokens=4000, max_prompt_windows=12),
+        bound_ranker=ranges,
+    )
+
+    # Deliberately rank s2 low in rank_sections to verify anchor_section pins s2 first.
+    fake_ranked = [
+        ("uk/ukpga/1980/58/s4A", 0.9),
+        ("uk/ukpga/1980/58/s50", 0.8),
+        ("uk/ukpga/1980/58/s51", 0.7),
+        ("uk/ukpga/1980/58/s52", 0.6),
+        ("uk/ukpga/1980/58/s53", 0.5),
+        ("uk/ukpga/1980/58/s2", 0.4),
+    ]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("chapterverse.pipeline.rank_sections", lambda *a, **kw: fake_ranked)
+        events, outcome = run(
+            pipeline,
+            "How long do I have to sue in tort? (s.2 Limitation Act 1980)",
+            selected_coordinate="uk/ukpga/1980/58/s2",
+        )
+
+    assert outcome.mode == "generated"
+    (route_ev,) = of(events, RouteEvent)
+    assert route_ev.coordinates == ("uk/ukpga/1980/58",)
+    (sources_ev,) = of(events, SourcesEvent)
+    assert sources_ev.windows[0].coordinate == "uk/ukpga/1980/58/s2"
+    cited_coords = {cit.coordinate for ev in of(events, SentenceEvent) for cit in ev.citations}
+    assert {
+        "uk/ukpga/1980/58/s2",
+        "uk/ukpga/1980/58/s4A",
+        "uk/ukpga/1980/58/s11",
+        "uk/ukpga/1980/58/s14A",
+        "uk/ukpga/1980/58/s14B",
+        "uk/ukpga/1980/58/s28",
+        "uk/ukpga/1980/58/s32",
+        "uk/ukpga/1980/58/s41",
+    } <= cited_coords
+
+
+def test_narrow_section_and_quote_queries_do_not_broaden(
+    fixture_router: Router, store: CountingStore
+) -> None:
+    pipeline = make(fixture_router, store, FakeRotation([(GOOD1, "stop")]))
+    _, explicit_out = run(pipeline, S124_QUERY)
+    assert explicit_out.fact is not None
+    assert explicit_out.fact.coordinates == ("uk/ukpga/1996/18/s124",)
+
+    quote_events, quote_out = run(
+        make(fixture_router, store, FakeRotation()),
+        "Quote section 124 of the Employment Rights Act 1996",
+    )
+    assert quote_out.fact is not None
+    assert quote_out.fact.coordinates == ("uk/ukpga/1996/18/s124",)
+    assert len(of(quote_events, ExtractiveEvent)) == 1
+
+    bare_events, bare_out = run(
+        make(fixture_router, store, FakeRotation([(GOOD1, "stop")])),
+        "What does section 124 say? (s.124 Employment Rights Act 1996)",
+        selected_coordinate="uk/ukpga/1996/18/s124",
+    )
+    assert bare_out.fact is not None
+    assert bare_out.fact.coordinates == ("uk/ukpga/1996/18/s124",)
+    assert len(of(bare_events, SentenceEvent)) == 1

@@ -96,6 +96,7 @@ from starlette.types import Receive, Scope, Send
 from symspellpy import SymSpell  # type: ignore[import-untyped]
 from tokenizers import Tokenizer
 
+from chapterverse.audit.continuation import GenerationSettings
 from chapterverse.audit.modal_path import BearerPost, ModalSGLangBackend
 from chapterverse.audit.policy import build_policy
 from chapterverse.bound_rank import InstrumentRanges
@@ -860,6 +861,7 @@ def build_runtime(environ: Mapping[str, str] | None = None) -> Runtime:
         config=PipelineConfig(
             premise_budget_tokens=settings.premise_budget_tokens,
             max_prompt_windows=settings.max_prompt_windows,
+            generation=GenerationSettings(answer_budget_s=settings.answer_budget_s),
             auto_select=_env_flag(env, "AUTO_SELECT_CLARIFY")
             if "AUTO_SELECT_CLARIFY" in env
             else True,

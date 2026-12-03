@@ -265,6 +265,67 @@ _REPEAL_AMEND_HEADING_RE: Final = re.compile(
     r"\b(?:repeals?|revocations?|amendments?\s+of\s+enactments?|consequential\s+amendments?)\b",
     re.IGNORECASE,
 )
+_NON_OPERATIVE_HEADING_RE: Final = re.compile(
+    r"\b(?:repeals?|revocations?|amendments?\s+of\s+enactments?"
+    r"|consequential\s+amendments?|transitional\s+provisions?)\b",
+    re.IGNORECASE,
+)
+_NON_OPERATIVE_QUERY_RE: Final = re.compile(
+    r"\b(?:repeals?|repealed|revocations?|revoked|consequential\s+amendments?|transitional)\b",
+    re.IGNORECASE,
+)
+_EXTERNAL_ACT_FOLLOW_RE: Final = re.compile(
+    r"^\s+of\s+(?:the\s+(?!this\b)(?:[A-Z]|said\s+Act)|that\s+Act"
+    r"|any\s+(?:other\s+)?(?:Act|Order|Regulations|enactment)|an\s+Act)",
+)
+_SCOPE_ONLY_SUB_RE: Final = re.compile(
+    r"^\s*(?:\(1\)\s*)?this\s+(?:section|regulation|article)\s+(?:applies|shall\s+apply)\s+to\b",
+    re.IGNORECASE,
+)
+_DURATION_OR_FIGURE_RE: Final = re.compile(
+    r"\b(?:year|years|month|months|week|weeks|day|days|£|\d+%)\b",
+    re.IGNORECASE,
+)
+_OPERATIVE_RULE_SUB_RE: Final = re.compile(
+    r"\b(?:shall\s+not\s+be\s+brought\s+after|period\s+applicable\s+is|that\s+period\s+is"
+    r"|time\s+limit\s+(?:is|shall\s+be)|overriding\s+time\s+limit)\b",
+    re.IGNORECASE,
+)
+_WHOLE_ACT_TERRITORIAL_LIMIT_RE: Final = re.compile(
+    r"(?<!of\s)\b(?:this\s+Act|these\s+Regulations|this\s+Order)\b[^.]{0,140}"
+    r"\b(?:does\s+not\s+extend|do\s+not\s+extend"
+    r"|extends?\s+(?:to\s+[\w\s,]+?)?\s+only\b|extends?\s+only\s+to\b|but\s+not\s+to\b)",
+    re.IGNORECASE,
+)
+_BLANKET_OVERRIDE_HEADING_RE: Final = re.compile(
+    r"\b(?:special\s+time\s+limit|exceptions?|exclusions?)\b",
+    re.IGNORECASE,
+)
+_BLANKET_OVERRIDE_TEXT_RE: Final = re.compile(
+    r"\bnone\s+of\s+the\s+(?:time\s+limits|provisions)\s+given\s+in\s+the\s+preceding\b",
+    re.IGNORECASE,
+)
+_DIRECT_OVERRIDE_TEXT_RE: Final = re.compile(
+    r"\b(?:shall\s+not\s+apply|does\s+not\s+apply|do\s+not\s+apply|not\s+subject\s+to)\b",
+    re.IGNORECASE,
+)
+_LONGSTOP_HEADING_RE: Final = re.compile(
+    r"\boverriding\s+(?:time\s+)?limit\b|\blong-?stop\b",
+    re.IGNORECASE,
+)
+_EXTENSION_HEADING_RE: Final = re.compile(
+    r"\bextension\b.*\b(?:limitation|period|time\s+limit)\b",
+    re.IGNORECASE,
+)
+_POSTPONEMENT_HEADING_RE: Final = re.compile(
+    r"\b(?:postponement|suspension)\b.*\b(?:limitation|period|time\s+limit)\b",
+    re.IGNORECASE,
+)
+_TIME_LIMIT_CONTEXT_RE: Final = re.compile(
+    r"\b(?:limitation|time\s+limit|long-?stop|sue|bring\s+an?\s+action"
+    r"|action\s+shall\s+not\s+be\s+brought)\b",
+    re.IGNORECASE,
+)
 
 INCOMPLETE_NOTICE: Final = providers_unavailable_notice()
 NO_TEXT_NOTICE: Final = NoticeEvent(
@@ -410,7 +471,11 @@ def _renumber(windows: Iterable[Window]) -> tuple[Window, ...]:
 
 def _term_overlap(text: str, terms: frozenset[str]) -> int:
     lowered = text.lower()
-    return sum(1 for t in terms if t in lowered or (len(t) >= 5 and t[:5] in lowered))  # noqa: PLR2004
+    return sum(
+        1
+        for t in terms
+        if re.search(rf"\b{re.escape(t[:5] if len(t) >= 5 else t)}", lowered)  # noqa: PLR2004
+    )
 
 
 _XrefScore = tuple[int, int, int, int, int]
@@ -429,6 +494,11 @@ def _is_stub_section(sec_windows: Sequence[tuple[int, Window]]) -> bool:
     return bool(sec_windows) and all(
         len(w.text.strip()) <= _STUB_WINDOW_MAX_CHARS for _, w in sec_windows
     )
+
+
+def _is_external_citation(text: str, end: int) -> bool:
+    """True when a citation match is followed by 'of the <Other Act>'."""
+    return bool(_EXTERNAL_ACT_FOLLOW_RE.match(text[end:]))
 
 
 def _score_exception_window(w: Window, terms: frozenset[str], top_hits: int) -> _XrefScore:
@@ -471,7 +541,11 @@ def _collect_forward_xrefs(
             if _REPEAL_AMEND_HEADING_RE.search(src_w.heading):
                 continue
             for m in find_citations(src_w.text):
-                if not m.canonical or is_relative(m.canonical):
+                if (
+                    not m.canonical
+                    or is_relative(m.canonical)
+                    or _is_external_citation(src_w.text, m.end)
+                ):
                     continue
                 for target_sec in _resolve_forward_targets(m.canonical, src_sec, by_sec):
                     if target_sec == src_sec or target_sec in top_five:
@@ -559,7 +633,9 @@ def _collect_backward_xrefs(
         cited_secs = {
             m.canonical.split("/", 1)[0]
             for m in find_citations(w.text)
-            if m.canonical and not is_relative(m.canonical)
+            if m.canonical
+            and not is_relative(m.canonical)
+            and not _is_external_citation(w.text, m.end)
         }
         if not any(t in top_tails and top_tails[t] != sec for t in cited_secs):
             continue
@@ -667,8 +743,31 @@ def _push_relative_refs(
             push(item)
 
 
+def _push_operative_pair(
+    scored: Sequence[tuple[int, Window, tuple[int, int] | None]],
+    op1: tuple[int, Window, tuple[int, int] | None] | None,
+    sub_to_item: Mapping[str, tuple[int, Window, tuple[int, int] | None]],
+    push: Callable[[tuple[int, Window, tuple[int, int] | None]], None],
+) -> None:
+    if op1 is None or op1[1].status is not TemporalStatus.IN_FORCE:
+        return
+    push(op1)
+    _push_relative_refs(op1, sub_to_item, push)
+    if not (
+        _SCOPE_ONLY_SUB_RE.search(op1[1].text) and not _DURATION_OR_FIGURE_RE.search(op1[1].text)
+    ):
+        return
+    for item in scored:
+        if item[1].status is TemporalStatus.IN_FORCE and _OPERATIVE_RULE_SUB_RE.search(
+            item[1].text
+        ):
+            _push_relative_refs(item, sub_to_item, push)
+            push(item)
+            break
+
+
 def _order_section_windows(
-    sec_windows: list[tuple[int, Window]],
+    sec_windows: Sequence[tuple[int, Window]],
     terms: frozenset[str],
     *,
     sec_coord: Coordinate = "",
@@ -700,12 +799,27 @@ def _order_section_windows(
             ordered.append(item)
             used.add(item[0])
 
-    if best_candidate is not None:
-        push(best_candidate)
     op1 = sub_to_item.get("1")
-    if op1 is not None and op1[1].status is TemporalStatus.IN_FORCE:
-        push(op1)
-        _push_relative_refs(op1, sub_to_item, push)
+    prefer_op1 = False
+    if (
+        op1 is not None
+        and op1[1].status is TemporalStatus.IN_FORCE
+        and best_candidate is not None
+        and best_candidate is not op1
+    ):
+        _, op1_cov, _ = highlight_span(f"{op1[1].heading} {op1[1].text}", terms)
+        _, best_cov, _ = highlight_span(
+            f"{best_candidate[1].heading} {best_candidate[1].text}", terms
+        )
+        prefer_op1 = op1_cov >= best_cov
+
+    if prefer_op1 and best_candidate is not None:
+        _push_operative_pair(scored, op1, sub_to_item, push)
+        push(best_candidate)
+    else:
+        if best_candidate is not None:
+            push(best_candidate)
+        _push_operative_pair(scored, op1, sub_to_item, push)
     for item in scored:
         if item[0] in citing_windows:
             push(item)
@@ -724,7 +838,8 @@ def _extent_reserved_items(
     query: str,
     max_windows: int,
 ) -> list[tuple[int, Window, tuple[int, int] | None]]:
-    if max_windows < 2 or not _EXTENT_CUE_RE.search(query):  # noqa: PLR2004
+    has_cue = bool(_EXTENT_CUE_RE.search(query))
+    if max_windows < 2 or (not has_cue and max_windows <= MAX_PROMPT_WINDOWS):  # noqa: PLR2004
         return []
     rank_pos = {sec: pos for pos, sec in enumerate(ordered_secs)}
     extent_secs = [
@@ -750,6 +865,20 @@ def _extent_reserved_items(
             -idx,
         )
 
+    if not has_cue:
+        candidates = [
+            (idx, w)
+            for sec in extent_secs
+            for idx, w in by_sec[sec]
+            if w.status is TemporalStatus.IN_FORCE
+            and _WHOLE_ACT_TERRITORIAL_LIMIT_RE.search(w.text)
+        ]
+        if not candidates:
+            return []
+        idx, w = max(candidates, key=_extent_score)
+        span, _, _ = highlight_span(w.text, terms)
+        return [(idx, w, span)]
+
     cap = min(EXTENT_RESERVE_WINDOWS, max(1, max_windows - 1))
     picks: list[tuple[int, Window, tuple[int, int] | None]] = []
     if len(extent_secs) == 1:
@@ -768,6 +897,151 @@ def _extent_reserved_items(
     return picks
 
 
+def _demote_non_operative_sections(
+    ordered_secs: Sequence[Coordinate],
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+    query: str,
+) -> list[Coordinate]:
+    if _NON_OPERATIVE_QUERY_RE.search(query):
+        return list(ordered_secs)
+    operative: list[Coordinate] = []
+    non_operative: list[Coordinate] = []
+    for sec in ordered_secs:
+        wins = by_sec.get(sec, ())
+        if wins and any(_NON_OPERATIVE_HEADING_RE.search(w.heading) for _, w in wins):
+            non_operative.append(sec)
+        else:
+            operative.append(sec)
+    return operative + non_operative
+
+
+def _is_scope_only_window(w: Window) -> bool:
+    return bool(_SCOPE_ONLY_SUB_RE.search(w.text)) and not _DURATION_OR_FIGURE_RE.search(w.text)
+
+
+def _is_time_limit_context(query: str, top_wins: Sequence[tuple[int, Window]]) -> bool:
+    """True when the query or top-ranked section concerns statutory limitation periods."""
+    return bool(_TIME_LIMIT_CONTEXT_RE.search(query)) or any(
+        _TIME_LIMIT_CONTEXT_RE.search(w.heading) or _TIME_LIMIT_CONTEXT_RE.search(w.text)
+        for _, w in top_wins
+        if w.status is TemporalStatus.IN_FORCE
+    )
+
+
+def _broad_qualifier_items(
+    by_sec: Mapping[Coordinate, Sequence[tuple[int, Window]]],
+    ordered_secs: Sequence[Coordinate],
+    section_lists: Sequence[list[tuple[int, Window, tuple[int, int] | None]]],
+    terms: frozenset[str],
+    *,
+    query: str = "",
+    max_windows: int,
+) -> list[tuple[int, Window, tuple[int, int] | None]]:
+    """Select one representative section per Act-wide statutory qualifier when expanded."""
+    if max_windows <= MAX_PROMPT_WINDOWS or not ordered_secs:
+        return []
+
+    top_tail = ordered_secs[0].rsplit("/", 1)[-1]
+    already_top = set(ordered_secs[:3])
+    picked_secs = set(already_top)
+    items_by_sec = dict(zip(ordered_secs, section_lists, strict=True))
+
+    search_order = list(dict.fromkeys([*ordered_secs, *by_sec.keys()]))
+    round2_covered = set(ordered_secs[:ROUND2_BREADTH_SECTIONS])
+    unrepresented = [s for s in search_order if s not in round2_covered]
+    in_round2 = list(ordered_secs[3:ROUND2_BREADTH_SECTIONS])
+    candidates = [
+        sec
+        for sec in (*unrepresented, *in_round2)
+        if sec not in picked_secs
+        and (wins := by_sec.get(sec))
+        and not _is_stub_section(wins)
+        and not any(_NON_OPERATIVE_HEADING_RE.search(w.heading) for _, w in wins)
+        and any(w.status is TemporalStatus.IN_FORCE for _, w in wins)
+    ]
+
+    def _section_items(
+        sec: Coordinate, *, structural: bool = False
+    ) -> list[tuple[int, Window, tuple[int, int] | None]]:
+        if structural:
+            return _order_section_windows(by_sec[sec], frozenset(), sec_coord=sec)
+        existing = items_by_sec.get(sec)
+        if existing is not None:
+            return existing
+        return _order_section_windows(by_sec[sec], terms, sec_coord=sec)
+
+    out: list[tuple[int, Window, tuple[int, int] | None]] = []
+
+    def _pick(
+        pred: Callable[[Sequence[tuple[int, Window]]], bool],
+        *,
+        want_pair: bool = False,
+    ) -> None:
+        for sec in candidates:
+            if sec in picked_secs:
+                continue
+            wins = by_sec[sec]
+            if not pred(wins):
+                continue
+            items = _section_items(sec)
+            in_force = [item for item in items if item[1].status is TemporalStatus.IN_FORCE]
+            if not in_force:
+                continue
+            if want_pair:
+                sub1 = next((item for item in in_force if item[1].coordinate == f"{sec}/1"), None)
+                if sub1 is not None and _is_scope_only_window(sub1[1]):
+                    structural_items = [
+                        item
+                        for item in _section_items(sec, structural=True)
+                        if item[1].status is TemporalStatus.IN_FORCE
+                    ]
+                    if len(structural_items) >= 2:  # noqa: PLR2004
+                        span_by_idx = {idx: span for idx, _, span in in_force}
+                        picked_secs.add(sec)
+                        for idx, w, _ in structural_items[:2]:
+                            out.append((idx, w, span_by_idx.get(idx)))
+                        return
+            picked_secs.add(sec)
+            take_two = (
+                want_pair
+                and len(in_force) >= 2  # noqa: PLR2004
+                and _is_scope_only_window(in_force[0][1])
+            )
+            out.extend(in_force[: 2 if take_two else 1])
+            return
+
+    def _is_blanket_override(wins: Sequence[tuple[int, Window]]) -> bool:
+        return any(_BLANKET_OVERRIDE_HEADING_RE.search(w.heading) for _, w in wins) and any(
+            w.status is TemporalStatus.IN_FORCE and _BLANKET_OVERRIDE_TEXT_RE.search(w.text)
+            for _, w in wins
+        )
+
+    def _is_direct_override(wins: Sequence[tuple[int, Window]]) -> bool:
+        for _, w in wins:
+            if w.status is not TemporalStatus.IN_FORCE or not _DIRECT_OVERRIDE_TEXT_RE.search(
+                w.text
+            ):
+                continue
+            cites_top = any(
+                m.canonical
+                and not is_relative(m.canonical)
+                and not _is_external_citation(w.text, m.end)
+                and m.canonical.split("/", 1)[0] == top_tail
+                for m in find_citations(w.text)
+            )
+            if cites_top:
+                return True
+        return False
+
+    _pick(_is_blanket_override, want_pair=True)
+    _pick(_is_direct_override, want_pair=True)
+    if _is_time_limit_context(query, by_sec.get(ordered_secs[0], ())):
+        _pick(lambda wins: any(_LONGSTOP_HEADING_RE.search(w.heading) for _, w in wins))
+        _pick(lambda wins: any(_EXTENSION_HEADING_RE.search(w.heading) for _, w in wins))
+        _pick(lambda wins: any(_POSTPONEMENT_HEADING_RE.search(w.heading) for _, w in wins))
+    return out
+
+
 def _group_section_windows(
     windows: Sequence[Window],
     ranked_sections: Sequence[tuple[Coordinate, float]],
@@ -777,6 +1051,7 @@ def _group_section_windows(
     max_windows: int = MAX_PROMPT_WINDOWS,
 ) -> tuple[
     list[list[tuple[int, Window, tuple[int, int] | None]]],
+    list[tuple[int, Window, tuple[int, int] | None]],
     list[tuple[int, Window, tuple[int, int] | None]],
 ]:
     by_sec: dict[Coordinate, list[tuple[int, Window]]] = {}
@@ -804,8 +1079,9 @@ def _group_section_windows(
                 ordered_secs.append(sec_coord)
 
     if not ordered_secs:
-        return [], []
+        return [], [], []
 
+    ordered_secs = _demote_non_operative_sections(ordered_secs, by_sec, query)
     ordered_secs, citing_windows = _intra_instrument_xrefs(
         windows, ordered_secs, terms, by_sec=by_sec, query=query
     )
@@ -819,7 +1095,10 @@ def _group_section_windows(
         )
         for sec_coord in ordered_secs
     ]
-    return section_lists, reserved_items
+    qualifier_items = _broad_qualifier_items(
+        by_sec, ordered_secs, section_lists, terms, query=query, max_windows=max_windows
+    )
+    return section_lists, reserved_items, qualifier_items
 
 
 def _add_round3_depth(
@@ -892,11 +1171,38 @@ def _fill_tail_rank_order(
                 return
 
 
+def _add_round2_and_qualifiers(
+    section_lists: list[list[tuple[int, Window, tuple[int, int] | None]]],
+    qualifier_items: Sequence[tuple[int, Window, tuple[int, int] | None]],
+    chosen: dict[int, Window],
+    max_windows: int,
+    try_add: Callable[[int, Window, tuple[int, int] | None], bool],
+) -> None:
+    if qualifier_items:
+        for next_section in section_lists[1:3]:
+            if len(chosen) >= max_windows:
+                return
+            try_add(*next_section[0])
+        for item in qualifier_items:
+            if len(chosen) >= max_windows:
+                return
+            try_add(*item)
+        round2_rest = section_lists[3:ROUND2_BREADTH_SECTIONS]
+    else:
+        round2_rest = section_lists[1:ROUND2_BREADTH_SECTIONS]
+
+    for next_section in round2_rest:
+        if len(chosen) >= max_windows:
+            return
+        try_add(*next_section[0])
+
+
 def _allocate_ranked_windows(
     section_lists: list[list[tuple[int, Window, tuple[int, int] | None]]],
     max_windows: int,
     budget_tokens: int,
     reserved_items: Sequence[tuple[int, Window, tuple[int, int] | None]] = (),
+    qualifier_items: Sequence[tuple[int, Window, tuple[int, int] | None]] = (),
 ) -> tuple[dict[int, Window], int]:
     chosen: dict[int, Window] = {}
     used = 0
@@ -937,11 +1243,8 @@ def _allocate_ranked_windows(
         if not try_add(*item) and len(chosen) >= max_windows:
             break
 
-    # Round 2: ranks 2..ROUND2_BREADTH_SECTIONS get 1 window each
-    for next_section in section_lists[1:ROUND2_BREADTH_SECTIONS]:
-        if len(chosen) >= max_windows:
-            break
-        try_add(*next_section[0])
+    # Round 2: breadth ranks + optional broad statutory qualifiers
+    _add_round2_and_qualifiers(section_lists, qualifier_items, chosen, max_windows, try_add)
 
     # Round 3 & 4: with expanded window budget (> MAX_PROMPT_WINDOWS), add depth for ranks 2-3
     # and fill remaining slots round-robin (preferring sections under TOP_SECTION_WINDOWS) so no
@@ -982,14 +1285,18 @@ def select_ranked_windows(
         return Selection(_renumber(windows), "all", len(windows), full)
 
     terms = query_terms(query)
-    section_lists, reserved_items = _group_section_windows(
+    section_lists, reserved_items, qualifier_items = _group_section_windows(
         windows, ranked_sections, terms, query=query, max_windows=max_windows
     )
     if not section_lists:
         return select_windows(windows, query, budget_tokens=budget_tokens, max_windows=max_windows)
 
     chosen, used = _allocate_ranked_windows(
-        section_lists, max_windows, budget_tokens, reserved_items=reserved_items
+        section_lists,
+        max_windows,
+        budget_tokens,
+        reserved_items=reserved_items,
+        qualifier_items=qualifier_items,
     )
     if not chosen:
         return select_windows(windows, query, budget_tokens=budget_tokens, max_windows=max_windows)
@@ -1587,16 +1894,25 @@ class Pipeline:
                 citation = candidate_citation(top.label)
                 bound_result = self.router.route(f"{norm_text} ({citation})")
                 if bound_result.status is RouteStatus.BOUNDED:
-                    bound_result = self._expand_bound_result(bound_result, raw)
+                    bound_result, bound_prompt, anchor_section = self._broaden_discovery_bound(
+                        norm_text,
+                        norm_text,
+                        bound_result,
+                        request=request,
+                        context=None,
+                        force_discovery=True,
+                    )
+                    bound_result = self._expand_bound_result(bound_result, bound_prompt)
                     self._bounded(
                         request,
                         bound_result,
                         stream,
                         cancelled,
                         masked=masked,
-                        norm_text=norm_text,
+                        norm_text=bound_prompt,
                         selected=top,
                         alternatives=outcome.candidates,
+                        anchor_section=anchor_section,
                     )
                     return
             stream.outcome.mode = "clarify"
@@ -1753,6 +2069,58 @@ class Pipeline:
             resolved = (coord_rewritten, raw, self.router.route(coord_rewritten, context=context))
         return resolved
 
+    def _broaden_discovery_bound(
+        self,
+        raw: str,
+        prompt_text: str,
+        result: RouteResult,
+        *,
+        request: AskRequest,
+        context: RouteContext | None,
+        force_discovery: bool = False,
+    ) -> tuple[RouteResult, str, Coordinate | None]:
+        """Broaden a citationless discovery choice to its parent instrument with section anchor."""
+        if result.status is not RouteStatus.BOUNDED or len(result.coordinates) != 1:
+            return result, prompt_text, None
+        coord = str(result.coordinates[0])
+        inst_coord = instrument_coordinate(coord)
+        base = raw if force_discovery else _strip_trailing_choice(raw, self.router)
+        pit_as_at = (
+            request.as_at if request.as_at is not None else parse_exact_date(result.temporal_hint)
+        )
+        pit_hit = (
+            self.pit_limits is not None
+            and pit_as_at is not None
+            and not result.excluded
+            and self.pit_limits.lookup(coord, pit_as_at) is not None
+        )
+        if (
+            coord == inst_coord
+            or (not force_discovery and base == raw)
+            or is_quote_request(base)
+            or pit_hit
+        ):
+            return result, prompt_text, None
+
+        if not force_discovery:
+            base_result = self.router.route(base, context=context)
+            if base_result.status is not RouteStatus.UNRESOLVED or base_result.citations:
+                return result, prompt_text, None
+
+        inst_result = self.router.route(inst_coord, context=context)
+        if inst_result.status is not RouteStatus.BOUNDED:
+            return result, prompt_text, None
+
+        broadened = dataclasses.replace(
+            inst_result,
+            temporal_hint=result.temporal_hint,
+            repealed=result.repealed,
+            excluded=result.excluded,
+            corrections=result.corrections,
+            messages=result.messages,
+        )
+        return broadened, base, section_coordinate(coord)
+
     def _run(self, request: AskRequest, stream: _Stream, cancelled: Callable[[], bool]) -> None:
         raw = request.query
         prompt_text = raw
@@ -1768,10 +2136,20 @@ class Pipeline:
         # If the raw result is ROUTE_BOUNDED, use it and the raw text;
         # spelling correction is not applied and no corrections notice is sent.
         if raw_result.status is RouteStatus.BOUNDED:
+            raw_result, prompt_text, anchor_section = self._broaden_discovery_bound(
+                raw, prompt_text, raw_result, request=request, context=context
+            )
             raw_result = self._expand_bound_result(raw_result, prompt_text)
             stream.outcome.route_status = raw_result.status.value
             stream(RouteEvent.from_route_result(raw_result))
-            self._bounded(request, raw_result, stream, cancelled, norm_text=prompt_text)
+            self._bounded(
+                request,
+                raw_result,
+                stream,
+                cancelled,
+                norm_text=prompt_text,
+                anchor_section=anchor_section,
+            )
             return
 
         norm, masked, norm_result = self._normalise_and_route(raw, context)
@@ -1876,6 +2254,7 @@ class Pipeline:
         norm_text: str | None = None,
         selected: LabelledCoordinate | None = None,
         alternatives: tuple[LabelledCoordinate, ...] = (),
+        anchor_section: Coordinate | None = None,
     ) -> None:
         if masked is None:
             citation_spans = find_protected_spans(request.query)
@@ -1948,7 +2327,9 @@ class Pipeline:
                 spans={},
             )
             return
-        selection = self._select_windows_for_bound(windows, norm_text, bound)
+        selection = self._select_windows_for_bound(
+            windows, norm_text, bound, anchor_section=anchor_section
+        )
         stream.outcome.windows_total = selection.total
         stream.outcome.windows_sent = len(selection.windows)
         stream.outcome.selection = selection.strategy
@@ -2027,6 +2408,8 @@ class Pipeline:
         windows: Sequence[Window],
         norm_text: str,
         bound: list[str],
+        *,
+        anchor_section: Coordinate | None = None,
     ) -> Selection:
         is_whole_instrument = len(bound) == 1 and len(bound[0].split("/")) in (4, 5)
         full_cost = sum(_cost(w) for w in windows)
@@ -2056,6 +2439,12 @@ class Pipeline:
                     dense=self.dense,
                 )
         if ranked_sections:
+            if anchor_section is not None:
+                top_score = ranked_sections[0][1] + 1.0
+                ranked_sections = [
+                    (anchor_section, top_score),
+                    *((c, s) for c, s in ranked_sections if c != anchor_section),
+                ]
             return select_ranked_windows(
                 windows,
                 ranked_sections,

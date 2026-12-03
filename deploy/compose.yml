@@ -41,7 +41,7 @@ services:
       - "127.0.0.1:8000:8000"
     volumes:
       - artefacts:/data
-      - /var/lib/chapter-and-verse-ram:/ram
+      - ${CV_RAM_DIR:-/var/lib/chapter-and-verse-ram}:/ram
     tmpfs:
       - /tmp:size=256m,mode=1777
     read_only: true

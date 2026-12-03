@@ -68,6 +68,33 @@ flowchart TD
 | `scripts/receipt.py` | Read-only CLI to inspect stored receipts (`answer_id` and deterministic `evidence_id`) and provider quota |
 | `docs/ARCHITECTURE.md` | Module map and SSE / `AnswerFactObject` interface contract |
 
+## Quickstart
+
+Local UI with the mock SSE streams (no Python corpus or API keys required):
+
+```bash
+npm --prefix web ci
+npm --prefix web run dev
+```
+
+Local real engine + Vite UI on `127.0.0.1:8000` and `localhost:5173` (keep secrets in an external env file outside the repository; fails before starting if required paths are missing):
+
+```bash
+LEGAL_DATA_ROOT=/path/to/data uv run python scripts/dev_engine.py \
+  --env-file ~/.config/chapter-and-verse/local.env --check
+LEGAL_DATA_ROOT=/path/to/data uv run python scripts/dev_engine.py \
+  --env-file ~/.config/chapter-and-verse/local.env --with-web
+```
+
+Deployment wrappers (see [deploy/README.md](deploy/README.md) for host setup and secret creation):
+
+```bash
+deploy/deploy.sh check-env --env-dir /etc/chapter-and-verse
+deploy/deploy.sh engine --env-dir /etc/chapter-and-verse
+sudo REPO_URL=https://github.com/OWNER/chapter-and-verse.git deploy/deploy.sh oracle
+VITE_TURNSTILE_SITE_KEY=... deploy/deploy.sh web
+```
+
 ## Development & Verification
 
 ```bash

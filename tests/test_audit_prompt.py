@@ -60,8 +60,15 @@ def windows(premise: Premise) -> tuple[Window, ...]:
 
 def test_prompt_sha_is_the_hash_of_every_template_part() -> None:
     assert re.fullmatch(r"[0-9a-f]{64}", PROMPT_SHA256)
-    assert PROMPT_SHA256 == "7fb8d0714c5f749cfa3101a5e63adc078eb4cb825fad9837a299569818b21e77"
+    assert PROMPT_SHA256 == "0f1eae29779b1165b23c0317ddacf5744552f4785f16bbb5d7d923cf525dbc66"
     assert sha256_hex(canonical_json(_TEMPLATE_PARTS)) == PROMPT_SHA256
+
+
+def test_qualifier_steer_note_covers_all_qualifier_classes() -> None:
+    from chapterverse.audit.prompt import QUALIFIER_STEER_NOTE  # noqa: PLC0415
+
+    for marker in ("not exceed", "limit", "at least", "lower of", "subject to"):
+        assert marker in QUALIFIER_STEER_NOTE
 
 
 def test_s124_prompt_numbers_passages_and_states_the_rules(windows: tuple[Window, ...]) -> None:
@@ -89,8 +96,8 @@ def test_s124_prompt_numbers_passages_and_states_the_rules(windows: tuple[Window
 
 def test_s124_prompt_is_lean(windows: tuple[Window, ...]) -> None:
     prompt = build_prompt(QUERY, windows)
-    assert prompt.chars == 3768
-    assert prompt.estimated_tokens == 942  # 3768 characters at 4 a token
+    assert prompt.chars == 3989
+    assert prompt.estimated_tokens == 998  # 3989 characters at 4 a token
     assert prompt.estimated_tokens < 1000
 
 

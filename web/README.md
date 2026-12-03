@@ -17,10 +17,17 @@ npm run test
 npm run lint
 ```
 
-To run the local engine for `npm run dev:engine` (bound to `127.0.0.1` only, with `DATABASE_URL` and Modal settings removed):
+To run the local engine for `npm run dev:engine` (bound to `127.0.0.1` only, with `DATABASE_URL` and Modal settings removed, and local artefacts auto-wired from `STORE_DIR`'s parent when present):
 
 ```
-uv run python scripts/dev_engine.py
+uv run python scripts/dev_engine.py --env-file ~/.config/chapter-and-verse/local.env
+```
+
+Or validate configuration and start both the local engine and `npm run dev:engine` in one command from the repository root:
+
+```
+uv run python scripts/dev_engine.py --env-file ~/.config/chapter-and-verse/local.env --check
+uv run python scripts/dev_engine.py --env-file ~/.config/chapter-and-verse/local.env --with-web
 ```
 
 ## Environment
